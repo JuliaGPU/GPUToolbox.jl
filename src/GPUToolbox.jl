@@ -8,5 +8,6 @@ include("threading.jl")
 include("memoization.jl")
 include("synchronization.jl")
 include("overlays.jl")
+include("launch.jl")
 
 end # module GPUToolbox
