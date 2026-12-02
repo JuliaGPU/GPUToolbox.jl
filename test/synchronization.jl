@@ -602,3 +602,65 @@ end
         @test timedwait(() -> (@atomic c.state) == GPUToolbox.RELEASED, 30) === :ok
     end
 end
+
+@testset "precompilation" begin
+    # a package that precompiles code waiting on a worker shouldn't have to precompile what
+    # the worker calls, too
+    mktempdir() do dir
+        probe_dir = joinpath(dir, "WaitProbe")
+        mkpath(joinpath(probe_dir, "src"))
+        write(joinpath(probe_dir, "Project.toml"), """
+        name = "WaitProbe"
+        uuid = "0c8b0f7e-5b0e-4c7c-9d55-3b1b8f0a1a11"
+        version = "0.1.0"
+
+        [deps]
+        Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
+        """)
+        write(joinpath(probe_dir, "src", "WaitProbe.jl"), """
+        module WaitProbe
+        using GPUToolbox
+
+        struct Deadline
+            time::UInt64
+        end
+        function sleep_until(d::Deadline)
+            while time_ns() < d.time
+                @gcsafe_ccall uv_sleep(1::Cuint)::Cvoid
+            end
+            return d.time
+        end
+        wait_until(d::Deadline) = something(cooperative_wait(sleep_until, d))
+        precompile(wait_until, (Deadline,))
+
+        # while generating output, the wait is performed on the calling thread. (with other
+        # types than the above, so that this doesn't compile what the test checks for)
+        const PRECOMPILE_RESULT = something(cooperative_wait(identity, 42))
+        const PRECOMPILE_ERROR = try
+            cooperative_wait(_ -> error("wait failed"), nothing)
+        catch err
+            err
+        end
+        end
+        """)
+
+        julia = joinpath(Sys.BINDIR, Base.julia_exename())
+        setup = """
+        using Pkg
+        Pkg.develop(PackageSpec(path=$(repr(pkgdir(GPUToolbox)))))
+        using WaitProbe
+        """
+        run(Cmd([julia, "--startup-file=no", "--project=$probe_dir", "-e", setup]))
+
+        check = """
+        using WaitProbe
+        println(WaitProbe.PRECOMPILE_RESULT, " ", WaitProbe.PRECOMPILE_ERROR.msg)
+        WaitProbe.wait_until(WaitProbe.Deadline(time_ns() + 10_000_000))
+        """
+        trace = joinpath(dir, "trace.jl")
+        out = read(Cmd([julia, "--startup-file=no", "--project=$probe_dir",
+                        "--trace-compile=$trace", "-e", check]), String)
+        @test out == "42 wait failed\n"
+        @test !occursin("GPUToolbox.perform!", read(trace, String))
+    end
+end
