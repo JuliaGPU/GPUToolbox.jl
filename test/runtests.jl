@@ -977,4 +977,5 @@ using IOCapture
     end
 
     include("synchronization.jl")
+    include("launch.jl")
 end
