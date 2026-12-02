@@ -99,6 +99,18 @@ function perform!(request::WaitRequest{W,O,R}) where {W,O,R}
     return
 end
 
+# perform a request on the calling thread. workers call `perform!` dynamically, so calling it
+# here, while generating output, is what puts it in a package image along with the code
+# that waits, instead of it being compiled on the first wait handed to a worker. (a function
+# of its own, as a `request` in `cooperative_wait` would be boxed, being captured there.)
+function wait_here(wait::W, obj::O) where {W,O}
+    request = WaitRequest{W,O,Base.promote_op(wait, O)}()
+    push!(request.call, (wait, obj))
+    perform!(request)
+    isempty(request.result) && throw(request.exception)
+    return Some(request.result[1])
+end
+
 @static if isdefined(Base, :tls_world_age)
     tls_world_age() = Base.tls_world_age()
 else
@@ -486,9 +498,8 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
                           spin::Union{Bool,Real}=true,
                           cancellable::Bool=false) where {W,O,S,D}
     spin isa Bool || spin >= 0 || throw(ArgumentError("spin duration must be non-negative"))
-    if GC.in_finalizer() || generating_output()
-        return Some(wait(obj))
-    end
+    GC.in_finalizer() && return Some(wait(obj))
+    generating_output() && return wait_here(wait, obj)
 
     # fast path: poll the object, without allocating the state needed for the slow path.
     # like the slow path (see `wait_uninterrupted`), polling is shielded from cancellation,
