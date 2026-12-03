@@ -589,6 +589,130 @@ using IOCapture
         @test occursin("documented device function", string(@doc mod.documented))
     end
 
+    @testset "binding overlays" begin
+        @eval module BindingOverlayTest
+            using GPUToolbox.Overlays: @binding_overlay
+            Base.Experimental.@MethodTable(method_table)
+            Base.Experimental.@MethodTable(other_table)
+
+            module Host
+                global io::IO = devnull
+                global untyped = 1
+                const table = [1, 2, 3]
+                const number = 1
+                const tuple = (1, 2, 3)
+                const name = "name"
+                const svec = Core.svec(1, 2)
+                const big = BigInt(2)^100
+                export table
+            end
+            using .Host
+
+            struct DeviceIO <: IO end
+
+            @binding_overlay method_table Host.io = DeviceIO()
+            @binding_overlay method_table Host.untyped = :anything
+            @binding_overlay method_table Host.table = Tuple(Host.table)
+            @binding_overlay other_table Host.table = (4, 5, 6)
+        end
+        mod = BindingOverlayTest
+        Overlays = GPUToolbox.Overlays
+        sig(table) = Overlays.binding_overlay_signature(table)
+        methods_in(table) = [m.method for m in Base._methods_by_ftype(sig(table), table, -1,
+                                                                      Base.get_world_counter())]
+        declared(table) = Dict(Overlays.binding_overlay_declaration(m) for m in methods_in(table))
+
+        @test declared(mod.method_table) ==
+              Dict(GlobalRef(mod.Host, :io) => mod.DeviceIO(),
+                   GlobalRef(mod.Host, :untyped) => :anything,
+                   GlobalRef(mod.Host, :table) => (1, 2, 3))
+        @test declared(mod.other_table) == Dict(GlobalRef(mod.Host, :table) => (4, 5, 6))
+        # the declarations of one table are not those of another
+        @test typeintersect(sig(mod.method_table), sig(mod.other_table)) === Union{}
+        # the function is only a place for these methods
+        @test isempty(methods(Overlays.binding_overlay))
+        # the declarations are no issue for a stack of tables
+        @test isempty(Overlays.audit(mod.method_table, mod.other_table))
+
+        # declaring an overlay again replaces it, however the table and the binding are
+        # written
+        @eval mod const alias = other_table
+        @eval mod const H = Host
+        @eval mod @binding_overlay alias H.table = (7, 8, 9)
+        @test declared(mod.other_table) == Dict(GlobalRef(mod.Host, :table) => (7, 8, 9))
+        if VERSION >= v"1.12-"
+            # deleting it restores the declaration it replaced, with that one's value
+            Base.delete_method(only(methods_in(mod.other_table)))
+            @test declared(mod.other_table) == Dict(GlobalRef(mod.Host, :table) => (4, 5, 6))
+        end
+        # ... but evaluating one expansion again can't change the value
+        @eval mod next_value = 1
+        ex = macroexpand(mod, :(@binding_overlay other_table Host.untyped = next_value))
+        Core.eval(mod, ex)
+        Core.eval(mod, ex)
+        @eval mod next_value = 2
+        @test_throws "again with another value from the same expansion" Core.eval(mod, ex)
+        @test declared(mod.other_table)[GlobalRef(mod.Host, :untyped)] == 1
+        # the table is evaluated once, and the declaration is made in the one that is checked
+        @eval mod switch = other_table
+        @eval mod @binding_overlay switch Host.untyped = (global switch = nothing; 3)
+        @test declared(mod.other_table)[GlobalRef(mod.Host, :untyped)] == 3
+        @eval mod switch = other_table
+        @eval mod @binding_overlay switch (global switch = nothing; Host).untyped = 4
+        @test declared(mod.other_table)[GlobalRef(mod.Host, :untyped)] == 4
+        @eval mod struct Selector end
+        @eval mod Base.getproperty(::Selector, ::Symbol) =
+            (global switch = (switch === nothing ? other_table : nothing))
+        @eval mod const selector = Selector()
+        @eval mod switch = nothing
+        @eval mod @binding_overlay selector.table Host.untyped = 5
+        @test declared(mod.other_table)[GlobalRef(mod.Host, :untyped)] == 5
+        @test isempty(methods(Overlays.binding_overlay))
+        # Revise may evaluate only the method definition of a declaration, which declares
+        # the value too
+        @eval mod Base.Experimental.@MethodTable(revise_table)
+        ex = macroexpand(mod, :(@binding_overlay revise_table Host.untyped = 2))
+        Core.eval(mod, only(filter(arg -> Meta.isexpr(arg, :(=)), ex.args)))
+        @test declared(mod.revise_table) == Dict(GlobalRef(mod.Host, :untyped) => 2)
+
+        # tables: one of `@MethodTable`
+        for table in (:nothing, :(Base.Experimental), :(Host.table),
+                      (isdefined(Core, :methodtable) ? (:(Core.methodtable),) : ())...)
+            @test_throws "expected a method table declared with" @eval mod @binding_overlay $table Host.io = DeviceIO()
+        end
+        # sources: a binding its module owns, global or holding an object
+        @test_throws "only globals, and constants that hold an object that `===` compares by address" @eval mod @binding_overlay method_table Host.number = 2
+        @test_throws "only globals, and constants that hold an object that `===` compares by address" @eval mod @binding_overlay method_table Host.tuple = (4, 5, 6)
+        @test_throws "only globals, and constants that hold an object that `===` compares by address" @eval mod @binding_overlay method_table Host.name = "other"
+        @test_throws "only globals, and constants that hold an object that `===` compares by address" @eval mod @binding_overlay method_table Base.sin = cos
+        @test_throws "only globals, and constants that hold an object that `===` compares by address" @eval mod @binding_overlay method_table Core.Int = Int32
+        # (a simple vector compares by content)
+        @test_throws "only globals, and constants that hold an object that `===` compares by address" @eval mod @binding_overlay method_table Host.svec = (1, 2)
+        @test_throws "`$(mod).Host.undefined`: it is not defined" @eval mod @binding_overlay method_table Host.undefined = 1
+        @test_throws "`$(mod)` imports it from `$(mod.Host)`" @eval mod @binding_overlay method_table BindingOverlayTest.table = (1,)
+        @test_throws "`Main` imports it from `Base`" @eval mod @binding_overlay method_table Main.stdout = DeviceIO()
+        # values: a global's declared type holds
+        @test_throws "with a value of type `Int64`" @eval mod @binding_overlay method_table Host.io = 1
+        @test_throws "expected `@binding_overlay table Mod.name = value`" @macroexpand GPUToolbox.Overlays.@binding_overlay table name = 1
+        # ... and none of these declared anything, here or in Base's table
+        @test length(declared(mod.method_table)) == 3
+        @test isempty(methods(Overlays.binding_overlay))
+        # a mutable object other than those qualifies, whatever it represents
+        @eval mod @binding_overlay method_table Host.big = 0
+        @test declared(mod.method_table)[GlobalRef(mod.Host, :big)] == 0
+
+        @test Overlays.has_identity([1])
+        @test Overlays.has_identity(Ref(1))
+        @test !Overlays.has_identity((1, 2))
+        @test !Overlays.has_identity("string")
+        @test !Overlays.has_identity(:symbol)
+        @test !Overlays.has_identity(Int)
+        @test !Overlays.has_identity(Base)
+        @test !Overlays.has_identity(sin)
+        @test !Overlays.has_identity(Core.svec(1, 2))
+        @test Overlays.has_identity(BigInt(1))
+    end
+
     @testset "host leaks" begin
         @eval module HostLeakTest
             using GPUToolbox

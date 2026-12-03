@@ -86,6 +86,13 @@ with a concrete signature for the host, and an image that refers to device symbo
 load (nor does a package image on Windows). Back-ends can check that with
 [`host_leaks`](@ref), e.g., as part of their tests.
 
+# Bindings
+
+A Base method can also be unsuited for a device because of a global it reads: `stdout`, or a
+lookup table stored in a `Vector`. [`@binding_overlay`](@ref) gives such a binding a constant
+to read in device code, so that the method doesn't have to be replaced. Binding overlays are
+declared in a method table and stacked like method overlays.
+
 # Tables
 
 - [`float64_overrides`](@ref): overrides of Base methods that use `Float64` to compute
@@ -102,6 +109,7 @@ include("overlays/float64.jl")
 include("overlays/int128.jl")
 include("overlays/throw.jl")
 include("overlays/device.jl")
+include("overlays/bindings.jl")
 
 
 ## checking

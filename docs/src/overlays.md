@@ -10,4 +10,8 @@ GPUToolbox.Overlays.device_throw
 GPUToolbox.Overlays.device_override
 GPUToolbox.Overlays.device_function
 GPUToolbox.Overlays.host_leaks
+GPUToolbox.Overlays.@binding_overlay
+GPUToolbox.Overlays.binding_overlay_signature
+GPUToolbox.Overlays.binding_overlay_declaration
+GPUToolbox.Overlays.has_identity
 ```
