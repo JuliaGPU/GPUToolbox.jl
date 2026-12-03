@@ -99,10 +99,14 @@ declared in a method table and stacked like method overlays.
   single- or half-precision results.
 - [`int128_overrides`](@ref): overrides of Base methods that use 128-bit integers to compute
   results for narrower ones.
+- [`lookup_table_overrides`](@ref): binding overlays that make the lookup tables of Base and
+  Random constants in device code.
 - [`throw_overrides`](@ref): overrides of Base methods that throw exceptions with messages
   built at run time.
 """
 module Overlays
+
+import Random
 
 include("overlays/exceptions.jl")
 include("overlays/float64.jl")
@@ -110,6 +114,7 @@ include("overlays/int128.jl")
 include("overlays/throw.jl")
 include("overlays/device.jl")
 include("overlays/bindings.jl")
+include("overlays/lookup_tables.jl")
 
 
 ## checking

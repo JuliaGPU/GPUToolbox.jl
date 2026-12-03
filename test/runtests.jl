@@ -713,6 +713,23 @@ using IOCapture
         @test Overlays.has_identity(BigInt(1))
     end
 
+    @testset "lookup tables" begin
+        Overlays = GPUToolbox.Overlays
+        table = Overlays.lookup_table_overrides
+        matches = Base._methods_by_ftype(Overlays.binding_overlay_signature(table), table, -1,
+                                         Base.get_world_counter())
+        declared = Dict(Overlays.binding_overlay_declaration(m.method) for m in matches)
+        @test length(declared) == 7
+        for (source, value) in declared
+            vector = getglobal(source.mod, source.name)
+            @test vector isa Vector
+            @test value == Tuple(vector)
+        end
+        @test GlobalRef(Base, :powers_of_ten) in keys(declared)
+        @test isempty(Overlays.audit(table, Overlays.throw_overrides, Overlays.int128_overrides,
+                                     Overlays.float64_overrides))
+    end
+
     @testset "host leaks" begin
         @eval module HostLeakTest
             using GPUToolbox
