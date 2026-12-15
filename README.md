@@ -26,6 +26,10 @@ This package currently exports the following:
 - `cooperative_wait`: wait for a GPU operation without blocking the calling thread, so that other tasks can run.
 -  Suffix literals like `1i8` (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) for constructing literals of a certain type.
 
+Use `using GPUToolbox: @public` to declare public names in packages that also support
+Julia 1.10. The macro requires an explicit import to avoid conflicts with packages
+that already define `@public`.
+
 It also provides `GPUToolbox.Overlays`, method tables with device overrides of Base
 functionality that GPU back-ends can share by stacking them underneath their own method
 table, and the tools back-ends use to define device-only functions and to check that no

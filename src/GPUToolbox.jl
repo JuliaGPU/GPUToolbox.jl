@@ -1,5 +1,6 @@
 module GPUToolbox
 
+include("public.jl")
 include("simpleversion.jl")
 include("ccalls.jl")
 include("literals.jl")
