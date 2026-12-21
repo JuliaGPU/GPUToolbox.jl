@@ -45,6 +45,83 @@ function spin_until(isdone::F, obj) where {F}
 end
 
 
+## signalling between threads
+
+# a spin lock whose waiters give up their CPU when they have to wait for long. the lock of a
+# completion is held by the driver's thread while it wakes up the waiting task, which
+# immediately takes the lock again. if that task runs on the same CPU, it preempts the
+# driver's thread, and would spin until the OS switches back. when all cores are busy (e.g.,
+# with PoCL executing the next kernel), that can take hundreds of µs.
+#
+# on Julia 1.13+, this reuses Base's spin lock implementation, overriding only `lock`.
+# defining methods like `islocked` or `Base.assert_havelock` (needed to wait on a
+# condition) for a new lock type invalidates the code Base compiled for conditions with an
+# unknown lock type, which then has to be recompiled at exit (in `temp_cleanup_atexit`).
+@static if isdefined(Threads, :AbstractSpinLock)
+    mutable struct YieldingSpinLock <: Threads.AbstractSpinLock
+        @atomic owned::Int      # as expected by the `AbstractSpinLock` methods
+        YieldingSpinLock() = new(0)
+    end
+else
+    # mutable, as an immutable wrapper is boxed when it is live across `try` (in `locked`)
+    mutable struct YieldingSpinLock <: Base.AbstractLock
+        const lock::Threads.SpinLock
+    end
+    YieldingSpinLock() = YieldingSpinLock(Threads.SpinLock())
+    Base.trylock(l::YieldingSpinLock) = trylock(l.lock)
+    Base.unlock(l::YieldingSpinLock) = unlock(l.lock)
+    Base.islocked(l::YieldingSpinLock) = islocked(l.lock)
+    Base.assert_havelock(l::YieldingSpinLock) = Base.assert_havelock(l.lock)
+end
+
+const LOCK_SPIN_ITERATIONS = 100
+
+# waiting for the lock hits safepoints, so that the garbage collector can run, where an
+# interrupt can be thrown. `wait(::GenericCondition)` relocks in a `finally` block, after
+# which the caller unlocks, so if that throws before acquiring the lock, the caller would
+# release a lock another thread holds. instead, interrupts are deferred until the lock is
+# acquired: this either returns or throws with the lock held. (acquire it with `locked`.)
+# that is not done with `disable_sigint`, which allocates on Julia 1.15.
+function Base.lock(l::YieldingSpinLock)
+    trylock(l) && return
+    ccall(:jl_sigatomic_begin, Cvoid, ())
+    i = 0
+    while !trylock(l)
+        if i < LOCK_SPIN_ITERATIONS
+            ccall(:jl_cpu_pause, Cvoid, ())
+            i += 1
+        else
+            yield_cpu()
+        end
+        GC.safepoint()
+    end
+    ccall(:jl_sigatomic_end, Cvoid, ())
+    return
+end
+
+# like `@lock`, but releasing the lock when acquiring it throws (see above)
+@inline function locked(f::F, l::YieldingSpinLock) where {F}
+    try
+        lock(l)
+    catch
+        unlock(l)
+        rethrow()
+    end
+    try
+        return f()
+    finally
+        unlock(l)
+    end
+end
+
+# let the OS run another thread on this CPU
+@static if Sys.iswindows()
+    yield_cpu() = ccall((:SwitchToThread, "kernel32"), stdcall, Cint, ())
+else
+    yield_cpu() = ccall(:sched_yield, Cint, ())
+end
+
+
 ## slow path: worker threads
 
 # blocking waits are performed on a pool of foreign threads (which Julia adopts). each
@@ -253,80 +330,6 @@ end
 # the event loop, which would add a thread hop (and depends on the thread running the event
 # loop to be available). the calling thread is adopted by Julia, which is safe as long as
 # driver calls that may be waiting on the callback are GC-safe.
-
-# a spin lock whose waiters give up their CPU when they have to wait for long. the lock of a
-# completion is held by the driver's thread while it wakes up the waiting task, which
-# immediately takes the lock again. if that task runs on the same CPU, it preempts the
-# driver's thread, and would spin until the OS switches back. when all cores are busy (e.g.,
-# with PoCL executing the next kernel), that can take hundreds of µs.
-#
-# on Julia 1.13+, this reuses Base's spin lock implementation, overriding only `lock`.
-# defining methods like `islocked` or `Base.assert_havelock` (needed to wait on a
-# condition) for a new lock type invalidates the code Base compiled for conditions with an
-# unknown lock type, which then has to be recompiled at exit (in `temp_cleanup_atexit`).
-@static if isdefined(Threads, :AbstractSpinLock)
-    mutable struct YieldingSpinLock <: Threads.AbstractSpinLock
-        @atomic owned::Int      # as expected by the `AbstractSpinLock` methods
-        YieldingSpinLock() = new(0)
-    end
-else
-    # mutable, as an immutable wrapper is boxed when it is live across `try` (in `locked`)
-    mutable struct YieldingSpinLock <: Base.AbstractLock
-        const lock::Threads.SpinLock
-    end
-    YieldingSpinLock() = YieldingSpinLock(Threads.SpinLock())
-    Base.trylock(l::YieldingSpinLock) = trylock(l.lock)
-    Base.unlock(l::YieldingSpinLock) = unlock(l.lock)
-    Base.islocked(l::YieldingSpinLock) = islocked(l.lock)
-    Base.assert_havelock(l::YieldingSpinLock) = Base.assert_havelock(l.lock)
-end
-
-const LOCK_SPIN_ITERATIONS = 100
-
-# waiting for the lock hits safepoints, so that the garbage collector can run, where an
-# interrupt can be thrown. `wait(::GenericCondition)` relocks in a `finally` block, after
-# which the caller unlocks, so if that throws before acquiring the lock, the caller would
-# release a lock another thread holds. instead, interrupts are deferred until the lock is
-# acquired: this either returns or throws with the lock held. (acquire it with `locked`.)
-# that is not done with `disable_sigint`, which allocates on Julia 1.15.
-function Base.lock(l::YieldingSpinLock)
-    trylock(l) && return
-    ccall(:jl_sigatomic_begin, Cvoid, ())
-    i = 0
-    while !trylock(l)
-        if i < LOCK_SPIN_ITERATIONS
-            ccall(:jl_cpu_pause, Cvoid, ())
-            i += 1
-        else
-            yield_cpu()
-        end
-        GC.safepoint()
-    end
-    ccall(:jl_sigatomic_end, Cvoid, ())
-    return
-end
-
-# like `@lock`, but releasing the lock when acquiring it throws (see above)
-@inline function locked(f::F, l::YieldingSpinLock) where {F}
-    try
-        lock(l)
-    catch
-        unlock(l)
-        rethrow()
-    end
-    try
-        return f()
-    finally
-        unlock(l)
-    end
-end
-
-# let the OS run another thread on this CPU
-@static if Sys.iswindows()
-    yield_cpu() = ccall((:SwitchToThread, "kernel32"), stdcall, Cint, ())
-else
-    yield_cpu() = ccall(:sched_yield, Cint, ())
-end
 
 # a condition protected by a spin lock, so that signalling from a driver thread never blocks
 # it in Julia's scheduler (as a `ReentrantLock` could)
