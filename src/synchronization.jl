@@ -345,10 +345,20 @@ release_completion(c::Completion) = @lock completion_pool_lock push!(completion_
 
 Signal that the operation a `subscribe` function (see [`cooperative_wait`](@ref)) registered
 a notification for has completed, waking up the waiting task. This can be called from a
-thread that is not managed by Julia (e.g., one owned by the driver), and does not throw.
+thread that is not managed by Julia (e.g., one owned by the driver), where it does not
+throw.
+
+On Julia's main thread, where interrupts are delivered, an interrupt that arrives while
+signalling is only thrown once the completion has been released. Driver calls made on that
+thread that can call back synchronously should therefore be made with interrupts disabled
+(see `disable_sigint`), as `cooperative_wait` does when calling `subscribe`.
 """
 function signal_completion(payload::Ptr{Cvoid})
     c = unsafe_pointer_to_objref(payload)::Completion
+    # an interrupt must not leave the completion signalled halfway, or the waiting task
+    # would never be woken. (not with `disable_sigint`, which allocates on Julia 1.15, so
+    # that finalizers could run before they are inhibited below.)
+    ccall(:jl_sigatomic_begin, Cvoid, ())
     # releasing the lock runs pending finalizers. that should not happen here, as the driver
     # may be holding locks a finalizer needs, so defer them to a thread managed by Julia.
     # (debug builds of Julia do run them when finalizers are re-enabled below.)
@@ -360,6 +370,7 @@ function signal_completion(payload::Ptr{Cvoid})
     ccall(:jl_gc_enable_finalizers_internal, Cvoid, ())
     # this is the last access, after which the completion may be freed
     @atomic :release c.state = RELEASED
+    ccall(:jl_sigatomic_end, Cvoid, ())
     return
 end
 
