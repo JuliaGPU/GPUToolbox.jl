@@ -196,7 +196,7 @@ end
         request = GPUToolbox.acquire_request(T),
         attempts = 0
         request.submitted = true
-        notify(request.done)
+        GPUToolbox.signal!(request.done)
         interrupted_wait = function ()
             GPUToolbox.wait_cooperatively(request, nothing, nothing)
             attempts += 1
@@ -205,7 +205,7 @@ end
         t = @async GPUToolbox.wait_uninterrupted(interrupted_wait, nothing)
         finished = timedwait(() -> istaskdone(t), 10) === :ok
         @test finished
-        finished || notify(request.done)
+        finished || GPUToolbox.signal!(request.done)
         @test_throws TaskFailedException wait(t)
         @test t.exception isa InterruptException
         @test attempts == 2
@@ -638,6 +638,26 @@ end
         unlock(c.cond)
         @test timedwait(() -> (@atomic c.state) == GPUToolbox.RELEASED, 30) === :ok
     end
+end
+
+# waking a task on another thread while holding a lock that never yields used to cost a
+# scheduler time slice (milliseconds) when both threads had to share a CPU
+Sys.islinux() && @testset "single CPU" begin
+    script = """
+    using GPUToolbox
+    wait200(_) = (@gcsafe_ccall usleep(200::Cuint)::Cint; nothing)
+    function median_ns(reps)
+        t = map(_ -> (t0 = time_ns(); cooperative_wait(wait200, nothing); time_ns() - t0),
+                1:reps)
+        return sort(t)[cld(reps, 2)]
+    end
+    median_ns(10)
+    print(median_ns(100))
+    """
+    cpu = ccall(:sched_getcpu, Cint, ())
+    cmd = setcpuaffinity(`$(Base.julia_cmd()) --startup-file=no --threads=1
+                          --project=$(Base.active_project()) -e $script`, [cpu + 1])
+    @test parse(Int, read(cmd, String)) < 2_000_000
 end
 
 @testset "precompilation" begin
