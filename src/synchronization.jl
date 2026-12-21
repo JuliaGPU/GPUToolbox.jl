@@ -270,8 +270,9 @@ end
         YieldingSpinLock() = new(0)
     end
 else
-    struct YieldingSpinLock <: Base.AbstractLock
-        lock::Threads.SpinLock
+    # mutable, as an immutable wrapper is boxed when it is live across `try` (in `locked`)
+    mutable struct YieldingSpinLock <: Base.AbstractLock
+        const lock::Threads.SpinLock
     end
     YieldingSpinLock() = YieldingSpinLock(Threads.SpinLock())
     Base.trylock(l::YieldingSpinLock) = trylock(l.lock)
@@ -282,7 +283,15 @@ end
 
 const LOCK_SPIN_ITERATIONS = 100
 
+# waiting for the lock hits safepoints, so that the garbage collector can run, where an
+# interrupt can be thrown. `wait(::GenericCondition)` relocks in a `finally` block, after
+# which the caller unlocks, so if that throws before acquiring the lock, the caller would
+# release a lock another thread holds. instead, interrupts are deferred until the lock is
+# acquired: this either returns or throws with the lock held. (acquire it with `locked`.)
+# that is not done with `disable_sigint`, which allocates on Julia 1.15.
 function Base.lock(l::YieldingSpinLock)
+    trylock(l) && return
+    ccall(:jl_sigatomic_begin, Cvoid, ())
     i = 0
     while !trylock(l)
         if i < LOCK_SPIN_ITERATIONS
@@ -293,7 +302,23 @@ function Base.lock(l::YieldingSpinLock)
         end
         GC.safepoint()
     end
+    ccall(:jl_sigatomic_end, Cvoid, ())
     return
+end
+
+# like `@lock`, but releasing the lock when acquiring it throws (see above)
+@inline function locked(f::F, l::YieldingSpinLock) where {F}
+    try
+        lock(l)
+    catch
+        unlock(l)
+        rethrow()
+    end
+    try
+        return f()
+    finally
+        unlock(l)
+    end
 end
 
 # let the OS run another thread on this CPU
@@ -382,8 +407,10 @@ function subscribe!(subscribe::F, obj, c::Completion) where {F}
 end
 
 function wait_completion(c::Completion)
-    @lock c.cond while (@atomic c.state) == PENDING
-        Base.wait(c.cond)
+    locked(c.cond.lock) do
+        while (@atomic c.state) == PENDING
+            Base.wait(c.cond)
+        end
     end
     return
 end

@@ -590,6 +590,43 @@ end
     @test timedwait(() -> @atomic(call.done), 30) === :ok
     @test !@atomic(call.failed)
 
+    # an interrupt while the woken task waits for the lock is only thrown once it holds it,
+    # so that it does not release the lock of the notifying thread (see above for the
+    # conditions under which SIGINT can be tested)
+    if Sys.islinux() && Threads.threadid() == 1 && !isdefined(Base, :CANCEL_TOKEN) &&
+       !(v"1.12-" <= VERSION < v"1.13-")
+        Base.exit_on_sigint(false)
+        c = GPUToolbox.Completion()
+        @atomic c.state = GPUToolbox.PENDING
+        parked = Threads.Atomic{Bool}(false)
+        notifier = nothing
+        try
+            notifier = on_foreign_thread() do
+                while !parked[]
+                    @gcsafe_ccall uv_sleep(1::Cuint)::Cvoid
+                end
+                @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                @lock c.cond begin
+                    @atomic c.state = GPUToolbox.SIGNALLED
+                    notify(c.cond)
+                    @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                    ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+                    @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                end
+            end
+            @test_throws InterruptException begin
+                parked[] = true
+                GPUToolbox.wait_completion(c)
+            end
+            @test !islocked(c.cond.lock)
+        finally
+            parked[] = true
+            @test timedwait(() -> @atomic(notifier.done), 30) === :ok
+            @test !@atomic(notifier.failed)
+            Base.exit_on_sigint(true)
+        end
+    end
+
     # a driver thread waiting for the lock lets the garbage collector run
     c = GPUToolbox.Completion()
     @atomic c.state = GPUToolbox.PENDING
