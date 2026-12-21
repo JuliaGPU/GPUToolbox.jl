@@ -638,6 +638,43 @@ end
         unlock(c.cond)
         @test timedwait(() -> (@atomic c.state) == GPUToolbox.RELEASED, 30) === :ok
     end
+
+    # an interrupt while signalling on the main thread (e.g., when a driver calls back from
+    # a call made there) is only thrown once the completion has been released (see above
+    # for the conditions under which SIGINT can be tested)
+    if Sys.islinux() && Threads.threadid() == 1 && !isdefined(Base, :CANCEL_TOKEN) &&
+       !(v"1.12-" <= VERSION < v"1.13-")
+        Base.exit_on_sigint(false)
+        c = GPUToolbox.Completion()
+        @atomic c.state = GPUToolbox.PENDING
+        signalling = Threads.Atomic{Bool}(false)
+        holder = nothing
+        try
+            holder = on_foreign_thread() do
+                @lock c.cond begin
+                    while !signalling[]
+                        @gcsafe_ccall uv_sleep(1::Cuint)::Cvoid
+                    end
+                    # give the main thread time to start spinning on the lock
+                    @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                    ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+                    @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                end
+            end
+            @test timedwait(() -> islocked(c.cond.lock), 30) === :ok
+            GC.@preserve c @test_throws InterruptException begin
+                signalling[] = true
+                GPUToolbox.signal_completion(pointer_from_objref(c))
+            end
+            @test (@atomic c.state) == GPUToolbox.RELEASED
+            @test !islocked(c.cond.lock)
+        finally
+            signalling[] = true
+            @test timedwait(() -> @atomic(holder.done), 30) === :ok
+            @test !@atomic(holder.failed)
+            Base.exit_on_sigint(true)
+        end
+    end
 end
 
 # waking a task on another thread while holding a lock that never yields used to cost a
