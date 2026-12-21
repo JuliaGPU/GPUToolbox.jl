@@ -196,7 +196,7 @@ end
         request = GPUToolbox.acquire_request(T),
         attempts = 0
         request.submitted = true
-        notify(request.done)
+        GPUToolbox.signal!(request.done)
         interrupted_wait = function ()
             GPUToolbox.wait_cooperatively(request, nothing, nothing)
             attempts += 1
@@ -205,7 +205,7 @@ end
         t = @async GPUToolbox.wait_uninterrupted(interrupted_wait, nothing)
         finished = timedwait(() -> istaskdone(t), 10) === :ok
         @test finished
-        finished || notify(request.done)
+        finished || GPUToolbox.signal!(request.done)
         @test_throws TaskFailedException wait(t)
         @test t.exception isa InterruptException
         @test attempts == 2
@@ -590,6 +590,43 @@ end
     @test timedwait(() -> @atomic(call.done), 30) === :ok
     @test !@atomic(call.failed)
 
+    # an interrupt while the woken task waits for the lock is only thrown once it holds it,
+    # so that it does not release the lock of the notifying thread (see above for the
+    # conditions under which SIGINT can be tested)
+    if Sys.islinux() && Threads.threadid() == 1 && !isdefined(Base, :CANCEL_TOKEN) &&
+       !(v"1.12-" <= VERSION < v"1.13-")
+        Base.exit_on_sigint(false)
+        c = GPUToolbox.Completion()
+        @atomic c.state = GPUToolbox.PENDING
+        parked = Threads.Atomic{Bool}(false)
+        notifier = nothing
+        try
+            notifier = on_foreign_thread() do
+                while !parked[]
+                    @gcsafe_ccall uv_sleep(1::Cuint)::Cvoid
+                end
+                @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                @lock c.cond begin
+                    @atomic c.state = GPUToolbox.SIGNALLED
+                    notify(c.cond)
+                    @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                    ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+                    @gcsafe_ccall uv_sleep(100::Cuint)::Cvoid
+                end
+            end
+            @test_throws InterruptException begin
+                parked[] = true
+                GPUToolbox.wait_completion(c)
+            end
+            @test !islocked(c.cond.lock)
+        finally
+            parked[] = true
+            @test timedwait(() -> @atomic(notifier.done), 30) === :ok
+            @test !@atomic(notifier.failed)
+            Base.exit_on_sigint(true)
+        end
+    end
+
     # a driver thread waiting for the lock lets the garbage collector run
     c = GPUToolbox.Completion()
     @atomic c.state = GPUToolbox.PENDING
@@ -601,6 +638,26 @@ end
         unlock(c.cond)
         @test timedwait(() -> (@atomic c.state) == GPUToolbox.RELEASED, 30) === :ok
     end
+end
+
+# waking a task on another thread while holding a lock that never yields used to cost a
+# scheduler time slice (milliseconds) when both threads had to share a CPU
+Sys.islinux() && @testset "single CPU" begin
+    script = """
+    using GPUToolbox
+    wait200(_) = (@gcsafe_ccall usleep(200::Cuint)::Cint; nothing)
+    function median_ns(reps)
+        t = map(_ -> (t0 = time_ns(); cooperative_wait(wait200, nothing); time_ns() - t0),
+                1:reps)
+        return sort(t)[cld(reps, 2)]
+    end
+    median_ns(10)
+    print(median_ns(100))
+    """
+    cpu = ccall(:sched_getcpu, Cint, ())
+    cmd = setcpuaffinity(`$(Base.julia_cmd()) --startup-file=no --threads=1
+                          --project=$(Base.active_project()) -e $script`, [cpu + 1])
+    @test parse(Int, read(cmd, String)) < 2_000_000
 end
 
 @testset "precompilation" begin

@@ -365,7 +365,10 @@ function search_device_symbol(owned, method::Method, @nospecialize(atype),
     return nothing
 end
 
+# the calling convention of a `foreigncall`: a symbol, or a tuple that starts with one. Julia
+# 1.15 wraps it as `svec(owner, index, convention)` to identify the call (JuliaLang/julia#65780)
 is_llvmcall_cc(cc) = cc isa QuoteNode ? is_llvmcall_cc(cc.value) :
+                     cc isa Core.SimpleVector ? is_llvmcall_cc(cc[3]) :
                      cc isa Tuple ? is_llvmcall_cc(first(cc)) : cc === :llvmcall
 is_llvmcall(f) = f === Core.Intrinsics.llvmcall || f == GlobalRef(Base, :llvmcall) ||
                  f == GlobalRef(Core.Intrinsics, :llvmcall)

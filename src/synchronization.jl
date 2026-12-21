@@ -45,12 +45,124 @@ function spin_until(isdone::F, obj) where {F}
 end
 
 
+## signalling between threads
+
+# a spin lock whose waiters give up their CPU when they have to wait for long. a thread that
+# wakes up a task on another thread holds the lock of the condition while doing so, and the
+# woken task immediately takes that lock again. if it runs on the same CPU, it preempts the
+# waking thread, and with a spin lock that never yields (like the one inside Base's
+# `Threads.Condition`) would spin until the OS switches back. that takes a scheduler time
+# slice, i.e., milliseconds, when the process can only use one CPU, and hundreds of µs when
+# all cores are busy (e.g., with PoCL executing the next kernel).
+#
+# on Julia 1.13+, this reuses Base's spin lock implementation, overriding only `lock`.
+# defining methods like `islocked` or `Base.assert_havelock` (needed to wait on a
+# condition) for a new lock type invalidates the code Base compiled for conditions with an
+# unknown lock type, which then has to be recompiled at exit (in `temp_cleanup_atexit`).
+@static if isdefined(Threads, :AbstractSpinLock)
+    mutable struct YieldingSpinLock <: Threads.AbstractSpinLock
+        @atomic owned::Int      # as expected by the `AbstractSpinLock` methods
+        YieldingSpinLock() = new(0)
+    end
+else
+    # mutable, as an immutable wrapper is boxed when it is live across `try` (in `locked`)
+    mutable struct YieldingSpinLock <: Base.AbstractLock
+        const lock::Threads.SpinLock
+    end
+    YieldingSpinLock() = YieldingSpinLock(Threads.SpinLock())
+    Base.trylock(l::YieldingSpinLock) = trylock(l.lock)
+    Base.unlock(l::YieldingSpinLock) = unlock(l.lock)
+    Base.islocked(l::YieldingSpinLock) = islocked(l.lock)
+    Base.assert_havelock(l::YieldingSpinLock) = Base.assert_havelock(l.lock)
+end
+
+const LOCK_SPIN_ITERATIONS = 100
+
+# waiting for the lock hits safepoints, so that the garbage collector can run, where an
+# interrupt can be thrown. `wait(::GenericCondition)` relocks in a `finally` block, after
+# which the caller unlocks, so if that throws before acquiring the lock, the caller would
+# release a lock another thread holds. instead, interrupts are deferred until the lock is
+# acquired: this either returns or throws with the lock held. (acquire it with `locked`.)
+# that is not done with `disable_sigint`, which allocates on Julia 1.15.
+function Base.lock(l::YieldingSpinLock)
+    trylock(l) && return
+    ccall(:jl_sigatomic_begin, Cvoid, ())
+    i = 0
+    while !trylock(l)
+        if i < LOCK_SPIN_ITERATIONS
+            ccall(:jl_cpu_pause, Cvoid, ())
+            i += 1
+        else
+            yield_cpu()
+        end
+        GC.safepoint()
+    end
+    ccall(:jl_sigatomic_end, Cvoid, ())
+    return
+end
+
+# like `@lock`, but releasing the lock when acquiring it throws (see above)
+@inline function locked(f::F, l::YieldingSpinLock) where {F}
+    try
+        lock(l)
+    catch
+        unlock(l)
+        rethrow()
+    end
+    try
+        return f()
+    finally
+        unlock(l)
+    end
+end
+
+# let the OS run another thread on this CPU
+@static if Sys.iswindows()
+    yield_cpu() = ccall((:SwitchToThread, "kernel32"), stdcall, Cint, ())
+else
+    yield_cpu() = ccall(:sched_yield, Cint, ())
+end
+
+# a flag that wakes up the task waiting for it, like a `Base.Event`, but protected by a
+# yielding spin lock (see above)
+mutable struct Signal
+    const cond::Base.GenericCondition{YieldingSpinLock}
+    @atomic set::Bool
+
+    Signal() = new(Base.GenericCondition(YieldingSpinLock()), false)
+end
+
+function signal!(s::Signal)
+    locked(s.cond.lock) do
+        @atomic s.set = true
+        notify(s.cond)
+    end
+    return
+end
+
+function wait_signal(s::Signal)
+    locked(s.cond.lock) do
+        while !(@atomic s.set)
+            Base.wait(s.cond)
+        end
+    end
+    return
+end
+
+reset_signal(s::Signal) = (@atomic s.set = false; nothing)
+
+
 ## slow path: worker threads
 
 # blocking waits are performed on a pool of foreign threads (which Julia adopts). each
 # worker handles a single request at a time, so a long wait does not delay other ones. idle
-# workers are reused last-in-first-out: the most recently used worker is likely still
-# spinning in the scheduler, and does not need to be woken up by the OS.
+# workers are reused last-in-first-out, so that the others can stay asleep.
+#
+# idle workers wait on a semaphore rather than in Julia's scheduler, which spins for a while
+# before putting the thread to sleep. when the worker and the caller it just woke share a
+# CPU (e.g., when the process can only use one), the caller would have to wait for that.
+# the semaphore is posted without holding a lock, as a woken worker that preempts the poster
+# could otherwise have to wait for it to be released (see `YieldingSpinLock` above).
 #
 # the number of workers is bounded, because drivers often spin while waiting, occupying a
 # CPU core per worker. when all workers are busy, objects that can be polled are polled on
@@ -80,11 +192,11 @@ mutable struct WaitRequest{W,O,R}
     const result::Vector{R}         # empty if `wait` threw
     exception::Any
     world::Any                      # boxed, as passed to `Core._call_in_world`
-    const done::Base.Event
+    const done::Signal
     submitted::Bool                 # whether a worker has been handed the request
 
     WaitRequest{W,O,R}() where {W,O,R} =
-        new(sizehint!(Tuple{W,O}[], 1), sizehint!(R[], 1), nothing, nothing, Base.Event(),
+        new(sizehint!(Tuple{W,O}[], 1), sizehint!(R[], 1), nothing, nothing, Signal(),
             false)
 end
 
@@ -117,12 +229,16 @@ else
     tls_world_age() = ccall(:jl_get_tls_world_age, UInt, ())
 end
 
+# we don't know the size of `uv_sem_t` (a `sem_t` on Linux, a Mach `semaphore_t` on macOS,
+# a `HANDLE` on Windows), so reserve enough space
+const UV_SEM_SIZE = 64
+
 mutable struct WaitWorker
-    const work::Base.Event      # autoreset
+    const work::Vector{UInt8}   # a `uv_sem_t`, posted when handing over a request
     const overflow::Bool
     request::Union{Nothing,WaitRequest}
 
-    WaitWorker(overflow::Bool) = new(Base.Event(true), overflow, nothing)
+    WaitWorker(overflow::Bool) = new(zeros(UInt8, UV_SEM_SIZE), overflow, nothing)
 end
 
 const MAX_WAIT_WORKERS = 4
@@ -155,7 +271,7 @@ function release_request(request::T) where {T<:WaitRequest}
     empty!(request.result)
     request.exception = nothing
     request.submitted = false
-    reset(request.done)
+    reset_signal(request.done)
     @lock request_pool_lock push!(get!(Vector{T}, request_pools, T)::Vector{T}, request)
     return
 end
@@ -166,7 +282,7 @@ function wait_worker_loop(data::Ptr{Cvoid})
     # `GC.enable_finalizers()` when releasing a lock doesn't run them.
     ccall(:jl_gc_disable_finalizers_internal, Cvoid, ())
     while true
-        Base.wait(worker.work)
+        @gcsafe_ccall uv_sem_wait(worker.work::Ptr{Cvoid})::Cvoid
         request = worker.request::WaitRequest
         worker.request = nothing
 
@@ -175,7 +291,7 @@ function wait_worker_loop(data::Ptr{Cvoid})
         # become available before waking the caller, so that it finds this worker when it
         # immediately waits again
         release_wait_worker(worker)
-        notify(request.done)
+        signal!(request.done)
     end
 end
 
@@ -191,8 +307,12 @@ function create_wait_worker(overflow::Bool)
     worker = WaitWorker(overflow)
     workers = overflow ? overflow_wait_workers : wait_workers
     push!(workers, worker)
-    started = false
+    initialized = started = false
     try
+        err = ccall(:uv_sem_init, Cint, (Ptr{Cvoid}, Cuint), worker.work, 0)
+        err == 0 || Base.uv_error("uv_sem_init", err)
+        initialized = true
+
         # we don't know what the size of uv_thread_t is, so reserve enough space
         tid = Ref{NTuple{32, UInt8}}(ntuple(i -> 0x00, Val(32)))
 
@@ -203,7 +323,10 @@ function create_wait_worker(overflow::Bool)
         started = true
         ccall(:uv_thread_detach, Cint, (Ptr{Cvoid},), tid)
     finally
-        started || pop!(workers)
+        if !started
+            pop!(workers)
+            initialized && ccall(:uv_sem_destroy, Cvoid, (Ptr{Cvoid},), worker.work)
+        end
     end
     return worker
 end
@@ -211,34 +334,27 @@ end
 # hand a request to a worker, returning whether one was available. that is always the case
 # for objects that cannot be polled, which use an overflow worker when all others are busy.
 function submit!(request::WaitRequest, pollable::Bool)
-    @lock wait_worker_lock begin
-        # handing over the request must not be interrupted halfway, or the worker would be
-        # lost
-        uninterruptible() do
-            worker = if !isempty(idle_wait_workers)
+    # handing over the request must not be interrupted halfway, or the worker would be lost
+    uninterruptible() do
+        worker = @lock wait_worker_lock begin
+            if !isempty(idle_wait_workers)
                 pop!(idle_wait_workers)
             elseif length(wait_workers) < MAX_WAIT_WORKERS
                 create_wait_worker(false)
             elseif pollable
-                return false
+                nothing
             elseif !isempty(idle_overflow_wait_workers)
                 pop!(idle_overflow_wait_workers)
             else
                 create_wait_worker(true)
             end
-            worker.request = request
-            try
-                notify(worker.work)
-            catch
-                # only acquiring the event's lock can be interrupted (e.g., by an exception
-                # scheduled onto this task), so nothing was published yet
-                worker.request = nothing
-                push!(idle_workers(worker), worker)
-                rethrow()
-            end
-            request.submitted = true
-            return true
         end
+        worker === nothing && return false
+        # wake the worker after releasing the lock, which it takes when done
+        worker.request = request
+        ccall(:uv_sem_post, Cvoid, (Ptr{Cvoid},), worker.work)
+        request.submitted = true
+        return true
     end
 end
 
@@ -253,55 +369,6 @@ end
 # the event loop, which would add a thread hop (and depends on the thread running the event
 # loop to be available). the calling thread is adopted by Julia, which is safe as long as
 # driver calls that may be waiting on the callback are GC-safe.
-
-# a spin lock whose waiters give up their CPU when they have to wait for long. the lock of a
-# completion is held by the driver's thread while it wakes up the waiting task, which
-# immediately takes the lock again. if that task runs on the same CPU, it preempts the
-# driver's thread, and would spin until the OS switches back. when all cores are busy (e.g.,
-# with PoCL executing the next kernel), that can take hundreds of µs.
-#
-# on Julia 1.13+, this reuses Base's spin lock implementation, overriding only `lock`.
-# defining methods like `islocked` or `Base.assert_havelock` (needed to wait on a
-# condition) for a new lock type invalidates the code Base compiled for conditions with an
-# unknown lock type, which then has to be recompiled at exit (in `temp_cleanup_atexit`).
-@static if isdefined(Threads, :AbstractSpinLock)
-    mutable struct YieldingSpinLock <: Threads.AbstractSpinLock
-        @atomic owned::Int      # as expected by the `AbstractSpinLock` methods
-        YieldingSpinLock() = new(0)
-    end
-else
-    struct YieldingSpinLock <: Base.AbstractLock
-        lock::Threads.SpinLock
-    end
-    YieldingSpinLock() = YieldingSpinLock(Threads.SpinLock())
-    Base.trylock(l::YieldingSpinLock) = trylock(l.lock)
-    Base.unlock(l::YieldingSpinLock) = unlock(l.lock)
-    Base.islocked(l::YieldingSpinLock) = islocked(l.lock)
-    Base.assert_havelock(l::YieldingSpinLock) = Base.assert_havelock(l.lock)
-end
-
-const LOCK_SPIN_ITERATIONS = 100
-
-function Base.lock(l::YieldingSpinLock)
-    i = 0
-    while !trylock(l)
-        if i < LOCK_SPIN_ITERATIONS
-            ccall(:jl_cpu_pause, Cvoid, ())
-            i += 1
-        else
-            yield_cpu()
-        end
-        GC.safepoint()
-    end
-    return
-end
-
-# let the OS run another thread on this CPU
-@static if Sys.iswindows()
-    yield_cpu() = ccall((:SwitchToThread, "kernel32"), stdcall, Cint, ())
-else
-    yield_cpu() = ccall(:sched_yield, Cint, ())
-end
 
 # a condition protected by a spin lock, so that signalling from a driver thread never blocks
 # it in Julia's scheduler (as a `ReentrantLock` could)
@@ -382,8 +449,10 @@ function subscribe!(subscribe::F, obj, c::Completion) where {F}
 end
 
 function wait_completion(c::Completion)
-    @lock c.cond while (@atomic c.state) == PENDING
-        Base.wait(c.cond)
+    locked(c.cond.lock) do
+        while (@atomic c.state) == PENDING
+            Base.wait(c.cond)
+        end
     end
     return
 end
@@ -403,7 +472,7 @@ function wait_cooperatively(request::WaitRequest, obj, isdone::D) where {D}
         end
     end
 
-    Base.wait(request.done)
+    wait_signal(request.done)
     return false
 end
 
