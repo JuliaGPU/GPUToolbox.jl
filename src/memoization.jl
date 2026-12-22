@@ -208,16 +208,14 @@ macro memoize(ex...)
             let cache = $(esc(global_cache)), key = Int($index_esc)
                 @static if VERSION >= v"1.11"
                     data = @atomic :acquire cache.data
-                    if data !== nothing && 1 <= key <= length(data)
+                    cached_value = if data !== nothing && 1 <= key <= length(data)
                         # bounds already checked above; skip the redundant check
-                        cached_value = @inbounds $slot_load(data, key)
-                        if cached_value !== nothing
-                            Base.something(cached_value)::$rettyp_esc
-                        else
-                            $grow_slow(cache, key) do
-                                $code_esc::$rettyp_esc
-                            end
-                        end
+                        @inbounds $slot_load(data, key)
+                    else
+                        nothing
+                    end
+                    if cached_value !== nothing
+                        Base.something(cached_value)::$rettyp_esc
                     else
                         $grow_slow(cache, key) do
                             $code_esc::$rettyp_esc

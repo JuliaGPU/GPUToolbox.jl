@@ -292,6 +292,23 @@ using IOCapture
         @test_throws BoundsError test_bad_index_memo(-1)
         @test bad_index_call_count[] == 0
 
+        # The body must only be expanded once, or a nested `@memoize` gets multiple caches.
+        # Cover each way to miss: no storage yet, beyond its end, and an empty slot.
+        nested_call_count = Ref(0)
+        function test_nested_memo(x)
+            @memoize index=x begin
+                @memoize begin
+                    nested_call_count[] += 1
+                    100
+                end::Int
+            end::Int
+        end
+
+        @test test_nested_memo(1) == 100
+        @test test_nested_memo(4) == 100
+        @test test_nested_memo(2) == 100
+        @test nested_call_count[] == 1
+
         @test_throws ArgumentError macroexpand(
             @__MODULE__, :(@memoize x::Int begin x end::Int)
         )
