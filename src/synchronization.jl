@@ -116,6 +116,17 @@ end
     end
 end
 
+# waiting on Base's locks and conditions is a cancellation point, unless told otherwise. that
+# is used here instead of `shielded` (see below), as entering a scope allocates.
+@static if isdefined(Base, :CANCEL_TOKEN)
+    lock_uncancellable(l::ReentrantLock) = lock(l; cancel=nothing)
+    wait_condition(cond, cancellable::Bool) =
+        cancellable ? Base.wait(cond) : Base.wait(cond; cancel=nothing)
+else
+    lock_uncancellable(l::ReentrantLock) = lock(l)
+    wait_condition(cond, cancellable::Bool) = Base.wait(cond)
+end
+
 # let the OS run another thread on this CPU
 @static if Sys.iswindows()
     yield_cpu() = ccall((:SwitchToThread, "kernel32"), stdcall, Cint, ())
@@ -140,10 +151,10 @@ function signal!(s::Signal)
     return
 end
 
-function wait_signal(s::Signal)
+function wait_signal(s::Signal, cancellable::Bool)
     locked(s.cond.lock) do
         while !(@atomic s.set)
-            Base.wait(s.cond)
+            wait_condition(s.cond, cancellable)
         end
     end
     return
@@ -334,9 +345,11 @@ end
 # hand a request to a worker, returning whether one was available. that is always the case
 # for objects that cannot be polled, which use an overflow worker when all others are busy.
 function submit!(request::WaitRequest, pollable::Bool)
-    # handing over the request must not be interrupted halfway, or the worker would be lost
-    uninterruptible() do
-        worker = @lock wait_worker_lock begin
+    # handing over the request must not be interrupted or cancelled halfway, or the worker
+    # would be lost
+    defer_interrupts() do
+        lock_uncancellable(wait_worker_lock)
+        worker = try
             if !isempty(idle_wait_workers)
                 pop!(idle_wait_workers)
             elseif length(wait_workers) < MAX_WAIT_WORKERS
@@ -348,6 +361,8 @@ function submit!(request::WaitRequest, pollable::Bool)
             else
                 create_wait_worker(true)
             end
+        finally
+            unlock(wait_worker_lock)
         end
         worker === nothing && return false
         # wake the worker after releasing the lock, which it takes when done
@@ -459,10 +474,10 @@ function subscribe!(subscribe::F, obj, c::Completion) where {F}
     return
 end
 
-function wait_completion(c::Completion)
+function wait_completion(c::Completion, cancellable::Bool)
     locked(c.cond.lock) do
         while (@atomic c.state) == PENDING
-            Base.wait(c.cond)
+            wait_condition(c.cond, cancellable)
         end
     end
     return
@@ -473,22 +488,31 @@ end
 
 # returns whether `obj` completed while polling for a worker to become available. when
 # resuming an interrupted wait, keeps waiting for the submitted request.
-function wait_cooperatively(request::WaitRequest, obj, isdone::D) where {D}
-    while !request.submitted && !submit!(request, isdone !== nothing)
-        # all workers are busy: poll the object, periodically checking for a worker
+function wait_cooperatively(request::WaitRequest, obj, isdone::D, cancellable::Bool) where {D}
+    if !request.submitted && !submit!(request, isdone !== nothing)
+        poll = () -> poll_until_submitted(request, obj, isdone)
+        (cancellable ? poll() : shielded(poll)) && return true
+    end
+
+    wait_signal(request.done, cancellable)
+    return false
+end
+
+# all workers are busy: poll the object, periodically checking for a worker
+function poll_until_submitted(request::WaitRequest, obj, isdone::D) where {D}
+    while true
         t0 = time_ns()
         while time_ns() - t0 < POLL_RETRY_NS
             isdone(obj) && return true
             yield()
         end
+        submit!(request, true) && return false
     end
-
-    wait_signal(request.done)
-    return false
 end
 
-# run `f` in a scope that task cancellation does not apply to, and check afterwards whether
-# the task was cancelled in the meantime
+# run `f` in a scope that task cancellation does not apply to. entering a scope allocates, so
+# this is only used to call functions we were passed, which may contain any cancellation
+# point. callers check afterwards whether the task was cancelled in the meantime.
 @static if isdefined(Base, :CANCEL_TOKEN)
     shielded(f::F) where {F} = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
     check_cancelled() = Base.checkcancel(Base.CANCEL_TOKEN[])
@@ -497,8 +521,18 @@ else
     check_cancelled() = nothing
 end
 
+# like `disable_sigint`, which on Julia 1.15 also enters a scope to shield `f` from
+# cancellation, and thus allocates
+function defer_interrupts(f::F) where {F}
+    ccall(:jl_sigatomic_begin, Cvoid, ())
+    ret = f()
+    # when `f` throws, unwinding does this
+    ccall(:jl_sigatomic_end, Cvoid, ())
+    return ret
+end
+
 # run `f` without it being interrupted or cancelled
-uninterruptible(f::F) where {F} = shielded(() -> disable_sigint(f))
+uninterruptible(f::F) where {F} = shielded(() -> defer_interrupts(f))
 
 """
     cooperative_wait(wait, obj; subscribe=nothing, isdone=nothing, spin=true,
@@ -626,7 +660,7 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
         if !(old_world isa UInt && old_world == world)
             request.world = world
         end
-        slow_wait = () -> wait_cooperatively(request, obj, isdone)
+        slow_wait = () -> wait_cooperatively(request, obj, isdone, cancellable)
         polled = cancellable ? slow_wait() : wait_uninterrupted(slow_wait, interrupt)
         exception = request.exception
         result = isempty(request.result) ? nothing : Some{R}(request.result[1])
@@ -639,37 +673,34 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
         try
             slow_wait = function ()
                 uninterruptible(() -> subscribe!(subscribe, obj, c))
-                wait_completion(c)
+                wait_completion(c, cancellable)
             end
             cancellable ? slow_wait() : wait_uninterrupted(slow_wait, interrupt)
         finally
             # when unwinding (e.g., because of an interrupt), the callback may still use
             # the completion, which the pool keeps alive until then
-            disable_sigint(() -> release_completion(c))
+            defer_interrupts(() -> release_completion(c))
         end
         return nothing
     end
 end
 
 # an interrupt can be delivered wherever we yield or hit a safepoint. keep waiting, resuming
-# from where we were, and throw the first interrupt once done. cancellation is deferred by
-# running in a shielded scope.
+# from where we were, and throw the first interrupt once done. `slow_wait` itself is not
+# cancellable, so cancellation is only checked for afterwards.
 function wait_uninterrupted(slow_wait::F, interrupt) where {F}
-    ret = shielded() do
-        first_interrupt = interrupt
-        local ret
-        while true
-            try
-                ret = slow_wait()
-                break
-            catch err
-                err isa InterruptException || rethrow()
-                first_interrupt === nothing && (first_interrupt = err)
-            end
+    first_interrupt = interrupt
+    local ret
+    while true
+        try
+            ret = slow_wait()
+            break
+        catch err
+            err isa InterruptException || rethrow()
+            first_interrupt === nothing && (first_interrupt = err)
         end
-        first_interrupt === nothing || throw(first_interrupt)
-        return ret
     end
+    first_interrupt === nothing || throw(first_interrupt)
     check_cancelled()
     return ret
 end
