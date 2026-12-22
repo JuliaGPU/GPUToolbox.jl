@@ -187,7 +187,9 @@ reset_signal(s::Signal) = (@atomic s.set = false; nothing)
 # only the caller releases a request, once the worker has signalled it (its last access to
 # the request), or when polling found the object to have completed before submitting it.
 # requests of interrupted or cancelled waits are not reused.
-mutable struct WaitRequest{W,O,R}
+abstract type AbstractWaitRequest{W,O,R} end
+
+mutable struct WaitRequest{W,O,R} <: AbstractWaitRequest{W,O,R}
     const call::Vector{Tuple{W,O}}  # `(wait, obj)`, while in use
     const result::Vector{R}         # empty if `wait` threw
     exception::Any
@@ -200,10 +202,10 @@ mutable struct WaitRequest{W,O,R}
             false)
 end
 
-function perform!(request::WaitRequest{W,O,R}) where {W,O,R}
+function perform!(request::AbstractWaitRequest{W,O,R}) where {W,O,R}
     wait, obj = request.call[1]
     try
-        # inferred in the same world, so this only fails if inference is wrong
+        # R is inferred by the caller; static waits require stable method definitions.
         push!(request.result, wait(obj)::R)
     catch err
         request.exception = err
@@ -258,7 +260,19 @@ const request_pool_lock = Threads.SpinLock()
 # how long to poll before checking again whether a worker has become available
 const POLL_RETRY_NS = 100_000
 
-function acquire_request(::Type{T}) where {T<:WaitRequest}
+@inline wait_request_type(::Type{W}, ::Type{O}, ::Type{R}) where {W,O,R} = WaitRequest{W,O,R}
+
+@inline function prepare_request!(request::WaitRequest)
+    # only box the world when it changed, which is rare
+    world = tls_world_age()
+    old_world = request.world
+    if !(old_world isa UInt && old_world == world)
+        request.world = world
+    end
+    return
+end
+
+function acquire_request(::Type{T}) where {T<:AbstractWaitRequest}
     @lock request_pool_lock begin
         pool = get(request_pools, T, nothing)
         pool isa Vector{T} && !isempty(pool) && return pop!(pool)
@@ -266,7 +280,7 @@ function acquire_request(::Type{T}) where {T<:WaitRequest}
     return T()
 end
 
-function release_request(request::T) where {T<:WaitRequest}
+function release_request(request::T) where {T<:AbstractWaitRequest}
     empty!(request.call)
     empty!(request.result)
     request.exception = nothing
@@ -473,7 +487,7 @@ end
 
 # returns whether `obj` completed while polling for a worker to become available. when
 # resuming an interrupted wait, keeps waiting for the submitted request.
-function wait_cooperatively(request::WaitRequest, obj, isdone::D) where {D}
+function wait_cooperatively(request::AbstractWaitRequest, obj, isdone::D) where {D}
     while !request.submitted && !submit!(request, isdone !== nothing)
         # all workers are busy: poll the object, periodically checking for a worker
         t0 = time_ns()
@@ -511,6 +525,9 @@ on it in the meantime.
 separate thread (in the caller's world, i.e., seeing the same method definitions as a
 direct call), so it should block in a GC-safe manner (e.g., using [`@gcsafe_ccall`](@ref))
 and set up any thread-local state it relies on (e.g., the active context).
+
+For statically compiled applications, wrap `wait` in [`StaticWait`](@ref) to opt into
+typed callbacks on a separate shared worker pool instead of caller-world invocation.
 
 Alternatively, if the driver can notify completion by calling back, pass a function
 `subscribe(obj, payload::Ptr{Cvoid})` that registers such a callback, which in turn calls
@@ -608,24 +625,20 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
     # slow path: wait for a completion notification, or hand the wait to a worker thread
     if subscribe === nothing
         R = Base.promote_op(wait, O)
+        T = wait_request_type(W, O, R)
         # an interrupt while spinning on the pool's lock is deferred like above
         acquired = nothing
         while acquired === nothing
             try
-                acquired = acquire_request(WaitRequest{W,O,R})
+                acquired = acquire_request(T)
             catch err
                 (cancellable || !(err isa InterruptException)) && rethrow()
                 interrupt === nothing && (interrupt = err)
             end
         end
-        request = acquired::WaitRequest{W,O,R}
+        request = acquired::T
         push!(request.call, (wait, obj))
-        # only box the world when it changed, which is rare
-        world = tls_world_age()
-        old_world = request.world
-        if !(old_world isa UInt && old_world == world)
-            request.world = world
-        end
+        prepare_request!(request)
         slow_wait = () -> wait_cooperatively(request, obj, isdone)
         polled = cancellable ? slow_wait() : wait_uninterrupted(slow_wait, interrupt)
         exception = request.exception

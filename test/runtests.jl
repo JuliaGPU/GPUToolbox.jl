@@ -1118,6 +1118,7 @@ using IOCapture
     end
 
     include("synchronization.jl")
+    include("static_wait.jl")
     include("launch.jl")
     include("public.jl")
 end

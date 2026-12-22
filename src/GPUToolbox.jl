@@ -8,6 +8,7 @@ include("enum.jl")
 include("threading.jl")
 include("memoization.jl")
 include("synchronization.jl")
+include("static_wait.jl")
 include("overlays.jl")
 include("launch.jl")
 
