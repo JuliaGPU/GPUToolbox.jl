@@ -504,6 +504,25 @@ end
             end
         end
 
+        # when polling because all workers are busy, `isdone` does not need to contain one
+        with_busy_workers() do
+            src = Base.CancellationTokenSource()
+            op = Operation()
+            t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(src)) do
+                @async cooperative_wait(blocking_wait, op; isdone, spin=false,
+                                        cancellable=true)
+            end
+            yield()
+            Base.cancel!(src)
+            try
+                @test timedwait(() -> istaskdone(t), 30) === :ok
+            finally
+                complete!(op)
+            end
+            @test_throws TaskFailedException wait(t)
+            @test t.exception isa Base.CancellationRequest
+        end
+
         # and while waiting for the lock of the worker pool
         src = Base.CancellationTokenSource()
         op = Operation()

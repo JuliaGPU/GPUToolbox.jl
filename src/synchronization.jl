@@ -506,6 +506,8 @@ function poll_until_submitted(request::WaitRequest, obj, isdone::D) where {D}
             isdone(obj) && return true
             yield()
         end
+        # unlike waiting, yielding is not a cancellation point (a no-op when shielded)
+        check_cancelled()
         submit!(request, true) && return false
     end
 end
