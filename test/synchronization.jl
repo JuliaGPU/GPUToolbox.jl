@@ -263,19 +263,21 @@ end
     f = @eval _ -> :new_function
     @test cooperative_wait(f, nothing) == Some(:new_function)
 
-    # the function is called in the caller's world, like a direct call would be
-    let redefined = Ref(false), world = Base.get_world_counter()
+    # the function is called in the latest world, so it can be redefined during the wait
+    let redefinition = Ref{Any}(:after)
         function redefining_isdone(_)
-            redefined[] || (redefined[] = true; @eval changing_wait(_) = :after)
+            value, redefinition[] = redefinition[], nothing
+            value === nothing || @eval changing_wait(_) = $(QuoteNode(value))
             return false
         end
         @test cooperative_wait(changing_wait, nothing; isdone=redefining_isdone) ==
-              Some(:before)
-        @test redefined[]
-        # also when requests are reused across worlds
-        @test Base.invokelatest(cooperative_wait, changing_wait, nothing) == Some(:after)
-        @test Base.invoke_in_world(world, cooperative_wait, changing_wait, nothing) ==
-              Some(:before)
+              Some(:after)
+        # but not to return something else than was inferred
+        redefinition[] = "after"
+        @test_throws TypeError cooperative_wait(changing_wait, nothing;
+                                                isdone=redefining_isdone)
+        # only affecting waits by callers that do not see the new definition
+        @test Base.invokelatest(cooperative_wait, changing_wait, nothing) == Some("after")
     end
 
     # a long wait does not delay other ones, even with more waits than worker threads

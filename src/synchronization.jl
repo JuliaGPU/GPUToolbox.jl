@@ -189,8 +189,12 @@ reset_signal(s::Signal) = (@atomic s.set = false; nothing)
 # on a worker thread (e.g., when it triggers a collection) run on another thread instead.
 
 # requests are reused, so that waiting on a worker does not allocate. they are typed by the
-# function, the object and the inferred result type, so that those are not boxed either. to
-# make that type exact, the worker calls `wait` in the caller's world, like a direct call.
+# function, the object and the inferred result type, so that those are not boxed either.
+#
+# workers do not know the type of a request, so they perform it through a C function pointer
+# that is specialized for that type. unlike a dynamic call, that is supported by `juliac
+# --trim`. it does mean that `wait` runs in the latest world, and not in the caller's.
+#
 # the arguments and the result are kept in vectors, which store immutable values inline
 # (unlike a `Union{Nothing,T}` field when `T` contains references), and are emptied when the
 # request is released, so that idle requests do not keep the driver's objects alive.
@@ -202,19 +206,20 @@ mutable struct WaitRequest{W,O,R}
     const call::Vector{Tuple{W,O}}  # `(wait, obj)`, while in use
     const result::Vector{R}         # empty if `wait` threw
     exception::Any
-    world::Any                      # boxed, as passed to `Core._call_in_world`
+    const perform::Ptr{Cvoid}       # `perform!` for this type of request
     const done::Signal
     submitted::Bool                 # whether a worker has been handed the request
 
-    WaitRequest{W,O,R}() where {W,O,R} =
-        new(sizehint!(Tuple{W,O}[], 1), sizehint!(R[], 1), nothing, nothing, Signal(),
+    WaitRequest{W,O,R}(perform::Ptr{Cvoid}) where {W,O,R} =
+        new(sizehint!(Tuple{W,O}[], 1), sizehint!(R[], 1), nothing, perform, Signal(),
             false)
 end
 
 function perform!(request::WaitRequest{W,O,R}) where {W,O,R}
-    wait, obj = request.call[1]
     try
-        # inferred in the same world, so this only fails if inference is wrong
+        wait, obj = request.call[1]
+        # this fails when `wait` was redefined since the caller's world, for which `R` was
+        # inferred, and returns something that is not an `R`
         push!(request.result, wait(obj)::R)
     catch err
         request.exception = err
@@ -222,9 +227,12 @@ function perform!(request::WaitRequest{W,O,R}) where {W,O,R}
     return
 end
 
-# perform a request on the calling thread. workers call `perform!` dynamically, so calling it
-# here, while generating output, is what puts it in a package image along with the code
-# that waits, instead of it being compiled on the first wait handed to a worker. (a function
+WaitRequest{W,O,R}() where {W,O,R} =
+    WaitRequest{W,O,R}(@cfunction(perform!, Cvoid, (Ref{WaitRequest{W,O,R}},)))
+
+# perform a request on the calling thread. Julia 1.10 does not put functions that are only
+# used by `@cfunction` in a package image, so call `perform!` here, while generating output,
+# instead of having it compiled on the first wait handed to a worker. (a function
 # of its own, as a `request` in `cooperative_wait` would be boxed, being captured there.)
 function wait_here(wait::W, obj::O) where {W,O}
     request = WaitRequest{W,O,Base.promote_op(wait, O)}()
@@ -232,12 +240,6 @@ function wait_here(wait::W, obj::O) where {W,O}
     perform!(request)
     isempty(request.result) && throw(request.exception)
     return Some(request.result[1])
-end
-
-@static if isdefined(Base, :tls_world_age)
-    tls_world_age() = Base.tls_world_age()
-else
-    tls_world_age() = ccall(:jl_get_tls_world_age, UInt, ())
 end
 
 # we don't know the size of `uv_sem_t` (a `sem_t` on Linux, a Mach `semaphore_t` on macOS,
@@ -297,7 +299,7 @@ function wait_worker_loop(data::Ptr{Cvoid})
         request = worker.request::WaitRequest
         worker.request = nothing
 
-        Core._call_in_world(request.world, perform!, request)
+        ccall(request.perform, Cvoid, (Any,), request)
 
         # become available before waking the caller, so that it finds this worker when it
         # immediately waits again
@@ -544,9 +546,11 @@ Wait for `obj` to complete without blocking the calling thread, so that other ta
 on it in the meantime.
 
 `wait(obj)` should perform a blocking wait for `obj`. By default, it is executed on a
-separate thread (in the caller's world, i.e., seeing the same method definitions as a
-direct call), so it should block in a GC-safe manner (e.g., using [`@gcsafe_ccall`](@ref))
-and set up any thread-local state it relies on (e.g., the active context).
+separate thread, so it should block in a GC-safe manner (e.g., using
+[`@gcsafe_ccall`](@ref)) and set up any thread-local state it relies on (e.g., the active
+context). It then uses the latest method definitions, which can be newer than the ones the
+caller sees. If `wait` was redefined and returns a value that does not match the type that
+was inferred for the caller, a `TypeError` is thrown.
 
 Alternatively, if the driver can notify completion by calling back, pass a function
 `subscribe(obj, payload::Ptr{Cvoid})` that registers such a callback, which in turn calls
@@ -656,12 +660,6 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
         end
         request = acquired::WaitRequest{W,O,R}
         push!(request.call, (wait, obj))
-        # only box the world when it changed, which is rare
-        world = tls_world_age()
-        old_world = request.world
-        if !(old_world isa UInt && old_world == world)
-            request.world = world
-        end
         slow_wait = () -> wait_cooperatively(request, obj, isdone, cancellable)
         polled = cancellable ? slow_wait() : wait_uninterrupted(slow_wait, interrupt)
         exception = request.exception
