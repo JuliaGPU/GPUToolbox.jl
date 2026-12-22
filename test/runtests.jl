@@ -164,6 +164,27 @@ using IOCapture
         @test all(==((1, 1, 1, 1)), results)
     end
 
+    # Methods that only forward a callable are not specialized on it by default. If such a
+    # call isn't inlined, `juliac --trim` cannot resolve it.
+    @testset "specialization on forwarded callables" begin
+        function invoked_signatures(f, types)
+            code, _ = only(code_typed(f, types))
+            targets = [ex.args[1] for ex in code.code if Meta.isexpr(ex, :invoke)]
+            # Julia 1.12+ may refer to a `CodeInstance` instead of a `MethodInstance`
+            return [(t isa Core.MethodInstance ? t : t.def).specTypes for t in targets]
+        end
+
+        callable = () -> rand(Int)
+        F = typeof(callable)
+
+        call_get!(f, lazy) = @noinline get!(f, lazy)
+        @test Tuple{typeof(get!),F,LazyInitialized{Int}} in
+              invoked_signatures(call_get!, (F, LazyInitialized{Int}))
+
+        call_shielded(f) = @noinline GPUToolbox.shielded(f)
+        @test Tuple{typeof(GPUToolbox.shielded),F} in invoked_signatures(call_shielded, (F,))
+    end
+
     @testset "@memoize" begin
         # Test basic memoization without key
         call_count = Ref(0)

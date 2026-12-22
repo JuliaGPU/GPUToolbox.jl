@@ -490,7 +490,7 @@ end
 # run `f` in a scope that task cancellation does not apply to, and check afterwards whether
 # the task was cancelled in the meantime
 @static if isdefined(Base, :CANCEL_TOKEN)
-    shielded(f) = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
+    shielded(f::F) where {F} = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
     check_cancelled() = Base.checkcancel(Base.CANCEL_TOKEN[])
 else
     shielded(f) = f()
