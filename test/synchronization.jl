@@ -60,6 +60,18 @@ Base.@constprop :none function tuple_wait_allocations(op, n)
     return bytes
 end
 
+# calling `isdone` or `subscribe` allocates a scope on Julia 1.15, to shield them from task
+# cancellation, but not more than that
+@static if isdefined(Base, :CANCEL_TOKEN)
+    function shield_allocations()
+        shield() = Base.ScopedValues.with(() -> nothing, Base.CANCEL_TOKEN => nothing)
+        shield()
+        return @allocated shield()
+    end
+else
+    shield_allocations() = 0
+end
+
 # a wait whose function, object and result are immutable but contain references
 @noinline function pooled_wait_weakrefs()
     owner, obj = Ref(0), Ref(0)
@@ -76,6 +88,21 @@ function short_waits()
     for _ in 1:10
         cooperative_wait(blocking_wait, complete_after!(Operation(), 0.001); isdone)
     end
+end
+
+# run `f` while waits that can be polled do not get a worker, as those are all busy
+function with_busy_workers(f)
+    ops = [Operation() for _ in 1:GPUToolbox.MAX_WAIT_WORKERS]
+    waiters = map(ops) do op
+        @async cooperative_wait(blocking_wait, op; isdone, spin=false)
+    end
+    try
+        @test all(waiting, ops)
+        f()
+    finally
+        foreach(complete!, ops)
+    end
+    foreach(wait, waiters)
 end
 
 # wait for a worker to be waiting on `op`. the task that submitted it then waits too, as long
@@ -145,19 +172,17 @@ end
                            spin=1e-6) == Some(:waited)
     @test_throws ArgumentError cooperative_wait(blocking_wait, Operation(); spin=-1)
 
-    # without allocating (other than to shield from task cancellation, on Julia 1.14+)
-    if !isdefined(Base, :CANCEL_TOKEN)
-        op = complete!(Operation())
+    # without allocating
+    let op = complete!(Operation())
         fast_wait(op) = cooperative_wait(blocking_wait, op; isdone)
         fast_wait(op)
-        @test @allocated(fast_wait(op)) == 0
+        @test @allocated(fast_wait(op)) <= shield_allocations()
     end
 
     # requests are reused, so that waiting on a worker does not allocate either, also
     # not to box the object or the result
-    if !isdefined(Base, :CANCEL_TOKEN)
+    let op = complete!(Operation())
         worker_wait_allocations(4)
-        op = complete!(Operation())
         tuple_wait_allocations(op, 4)
         # the scheduler can allocate when the thread goes idle, so take the best batch
         @test minimum(worker_wait_allocations(32) for _ in 1:5) == 0
@@ -198,7 +223,7 @@ end
         request.submitted = true
         GPUToolbox.signal!(request.done)
         interrupted_wait = function ()
-            GPUToolbox.wait_cooperatively(request, nothing, nothing)
+            GPUToolbox.wait_cooperatively(request, nothing, nothing, false)
             attempts += 1
             attempts == 1 && throw(InterruptException())
         end
@@ -238,19 +263,21 @@ end
     f = @eval _ -> :new_function
     @test cooperative_wait(f, nothing) == Some(:new_function)
 
-    # the function is called in the caller's world, like a direct call would be
-    let redefined = Ref(false), world = Base.get_world_counter()
+    # the function is called in the latest world, so it can be redefined during the wait
+    let redefinition = Ref{Any}(:after)
         function redefining_isdone(_)
-            redefined[] || (redefined[] = true; @eval changing_wait(_) = :after)
+            value, redefinition[] = redefinition[], nothing
+            value === nothing || @eval changing_wait(_) = $(QuoteNode(value))
             return false
         end
         @test cooperative_wait(changing_wait, nothing; isdone=redefining_isdone) ==
-              Some(:before)
-        @test redefined[]
-        # also when requests are reused across worlds
-        @test Base.invokelatest(cooperative_wait, changing_wait, nothing) == Some(:after)
-        @test Base.invoke_in_world(world, cooperative_wait, changing_wait, nothing) ==
-              Some(:before)
+              Some(:after)
+        # but not to return something else than was inferred
+        redefinition[] = "after"
+        @test_throws TypeError cooperative_wait(changing_wait, nothing;
+                                                isdone=redefining_isdone)
+        # only affecting waits by callers that do not see the new definition
+        @test Base.invokelatest(cooperative_wait, changing_wait, nothing) == Some("after")
     end
 
     # a long wait does not delay other ones, even with more waits than worker threads
@@ -361,6 +388,27 @@ end
         @test t.exception isa InterruptException
     end
 
+    # also when polling because all workers are busy
+    with_busy_workers() do
+        op = Operation()
+        polls = Ref(0)
+        function interrupting_isdone(op)
+            polls[] += 1
+            polls[] == 1 && throw(InterruptException())
+            return isdone(op)
+        end
+        t = @async cooperative_wait(blocking_wait, op; spin=false,
+                                    isdone=interrupting_isdone)
+        try
+            @test timedwait(() -> polls[] > 10, 30) === :ok
+            @test !istaskdone(t)
+        finally
+            complete!(op)
+        end
+        @test_throws TaskFailedException wait(t)
+        @test t.exception isa InterruptException
+    end
+
     # and for interrupts while spinning on the lock of the request pool (see below for the
     # conditions under which SIGINT can be tested)
     if Sys.islinux() && Threads.threadid() == 1 && !isdefined(Base, :CANCEL_TOKEN) &&
@@ -423,6 +471,80 @@ end
         end
         @test_throws TaskFailedException wait(t)
         @test t.exception isa Base.CancellationRequest
+
+        # and when `isdone` contains a cancellation point, both when polling before handing
+        # the wait to a worker, and because all workers are busy
+        for busy in (false, true), cancellable in (false, true)
+            (busy ? with_busy_workers : (f -> f()))() do
+                src = Base.CancellationTokenSource()
+                op = Operation()
+                polls = Ref(0)
+                function cancelling_isdone(op)
+                    polls[] += 1
+                    polls[] == 1 && Base.cancel!(src)
+                    Base.checkcancel(Base.CANCEL_TOKEN[])
+                    return isdone(op)
+                end
+                t = Base.ScopedValues.with(Base.CANCEL_TOKEN =>
+                                           Base.CancellationToken(src)) do
+                    @async cooperative_wait(blocking_wait, op; cancellable, spin=!busy,
+                                            isdone=cancelling_isdone)
+                end
+                try
+                    if cancellable
+                        @test timedwait(() -> istaskdone(t), 30) === :ok
+                        @test polls[] == 1
+                    else
+                        @test timedwait(() -> polls[] > 10, 30) === :ok
+                        @test !istaskdone(t)
+                    end
+                finally
+                    complete!(op)
+                end
+                @test_throws TaskFailedException wait(t)
+                @test t.exception isa Base.CancellationRequest
+            end
+        end
+
+        # when polling because all workers are busy, `isdone` does not need to contain one
+        with_busy_workers() do
+            src = Base.CancellationTokenSource()
+            op = Operation()
+            t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(src)) do
+                @async cooperative_wait(blocking_wait, op; isdone, spin=false,
+                                        cancellable=true)
+            end
+            yield()
+            Base.cancel!(src)
+            try
+                @test timedwait(() -> istaskdone(t), 30) === :ok
+            finally
+                complete!(op)
+            end
+            @test_throws TaskFailedException wait(t)
+            @test t.exception isa Base.CancellationRequest
+        end
+
+        # and while waiting for the lock of the worker pool
+        src = Base.CancellationTokenSource()
+        op = Operation()
+        t = @lock GPUToolbox.wait_worker_lock begin
+            t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(src)) do
+                @async cooperative_wait(blocking_wait, op)
+            end
+            @test timedwait(() -> !isempty(GPUToolbox.wait_worker_lock.cond_wait), 30;
+                            pollint=0.001) === :ok
+            Base.cancel!(src)
+            t
+        end
+        try
+            @test waiting(op)
+            @test !istaskdone(t)
+        finally
+            complete!(op)
+        end
+        @test_throws TaskFailedException wait(t)
+        @test t.exception isa Base.CancellationRequest
     end
 
     # completion notifications from the driver, instead of a worker
@@ -436,13 +558,11 @@ end
         @test cooperative_wait(blocking_wait, Operation(); subscribe=immediate) === nothing
         @test subscribed[] == 1
 
-        # completions are reused, so that waiting for one does not allocate (other than to
-        # shield from task cancellation, on Julia 1.14+)
-        if !isdefined(Base, :CANCEL_TOKEN)
-            op = Operation()
+        # completions are reused, so that waiting for one does not allocate
+        let op = Operation()
             notified_wait(op) = cooperative_wait(blocking_wait, op; subscribe=immediate)
             notified_wait(op)
-            @test @allocated(notified_wait(op)) == 0
+            @test @allocated(notified_wait(op)) <= shield_allocations()
         end
 
         # or later, from another thread, while other tasks on this thread keep running
@@ -514,8 +634,24 @@ end
             end
         end
 
-        # the same goes for task cancellation
+        # the same goes for task cancellation, which does not apply to `subscribe` either
         if isdefined(Base, :CancellationTokenSource)
+            # cancelled while registering
+            src = Base.CancellationTokenSource()
+            registered = Ref(false)
+            subscribe = function (_, p)
+                Base.cancel!(src)
+                Base.checkcancel(Base.CANCEL_TOKEN[])
+                registered[] = true
+                GPUToolbox.signal_completion(p)
+            end
+            t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(src)) do
+                @async cooperative_wait(blocking_wait, Operation(); subscribe)
+            end
+            @test_throws TaskFailedException wait(t)
+            @test t.exception isa Base.CancellationRequest
+            @test registered[]
+
             for cancellable in (false, true)
                 src = Base.CancellationTokenSource()
                 notified = Base.Event()
@@ -616,7 +752,7 @@ end
             end
             @test_throws InterruptException begin
                 parked[] = true
-                GPUToolbox.wait_completion(c)
+                GPUToolbox.wait_completion(c, false)
             end
             @test !islocked(c.cond.lock)
         finally

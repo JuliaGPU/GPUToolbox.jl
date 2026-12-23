@@ -116,6 +116,17 @@ end
     end
 end
 
+# waiting on Base's locks and conditions is a cancellation point, unless told otherwise. that
+# is used here instead of `shielded` (see below), as entering a scope allocates.
+@static if isdefined(Base, :CANCEL_TOKEN)
+    lock_uncancellable(l::ReentrantLock) = lock(l; cancel=nothing)
+    wait_condition(cond, cancellable::Bool) =
+        cancellable ? Base.wait(cond) : Base.wait(cond; cancel=nothing)
+else
+    lock_uncancellable(l::ReentrantLock) = lock(l)
+    wait_condition(cond, cancellable::Bool) = Base.wait(cond)
+end
+
 # let the OS run another thread on this CPU
 @static if Sys.iswindows()
     yield_cpu() = ccall((:SwitchToThread, "kernel32"), stdcall, Cint, ())
@@ -140,10 +151,10 @@ function signal!(s::Signal)
     return
 end
 
-function wait_signal(s::Signal)
+function wait_signal(s::Signal, cancellable::Bool)
     locked(s.cond.lock) do
         while !(@atomic s.set)
-            Base.wait(s.cond)
+            wait_condition(s.cond, cancellable)
         end
     end
     return
@@ -178,8 +189,12 @@ reset_signal(s::Signal) = (@atomic s.set = false; nothing)
 # on a worker thread (e.g., when it triggers a collection) run on another thread instead.
 
 # requests are reused, so that waiting on a worker does not allocate. they are typed by the
-# function, the object and the inferred result type, so that those are not boxed either. to
-# make that type exact, the worker calls `wait` in the caller's world, like a direct call.
+# function, the object and the inferred result type, so that those are not boxed either.
+#
+# workers do not know the type of a request, so they perform it through a C function pointer
+# that is specialized for that type. unlike a dynamic call, that is supported by `juliac
+# --trim`. it does mean that `wait` runs in the latest world, and not in the caller's.
+#
 # the arguments and the result are kept in vectors, which store immutable values inline
 # (unlike a `Union{Nothing,T}` field when `T` contains references), and are emptied when the
 # request is released, so that idle requests do not keep the driver's objects alive.
@@ -191,19 +206,20 @@ mutable struct WaitRequest{W,O,R}
     const call::Vector{Tuple{W,O}}  # `(wait, obj)`, while in use
     const result::Vector{R}         # empty if `wait` threw
     exception::Any
-    world::Any                      # boxed, as passed to `Core._call_in_world`
+    const perform::Ptr{Cvoid}       # `perform!` for this type of request
     const done::Signal
     submitted::Bool                 # whether a worker has been handed the request
 
-    WaitRequest{W,O,R}() where {W,O,R} =
-        new(sizehint!(Tuple{W,O}[], 1), sizehint!(R[], 1), nothing, nothing, Signal(),
+    WaitRequest{W,O,R}(perform::Ptr{Cvoid}) where {W,O,R} =
+        new(sizehint!(Tuple{W,O}[], 1), sizehint!(R[], 1), nothing, perform, Signal(),
             false)
 end
 
 function perform!(request::WaitRequest{W,O,R}) where {W,O,R}
-    wait, obj = request.call[1]
     try
-        # inferred in the same world, so this only fails if inference is wrong
+        wait, obj = request.call[1]
+        # this fails when `wait` was redefined since the caller's world, for which `R` was
+        # inferred, and returns something that is not an `R`
         push!(request.result, wait(obj)::R)
     catch err
         request.exception = err
@@ -211,9 +227,12 @@ function perform!(request::WaitRequest{W,O,R}) where {W,O,R}
     return
 end
 
-# perform a request on the calling thread. workers call `perform!` dynamically, so calling it
-# here, while generating output, is what puts it in a package image along with the code
-# that waits, instead of it being compiled on the first wait handed to a worker. (a function
+WaitRequest{W,O,R}() where {W,O,R} =
+    WaitRequest{W,O,R}(@cfunction(perform!, Cvoid, (Ref{WaitRequest{W,O,R}},)))
+
+# perform a request on the calling thread. Julia 1.10 does not put functions that are only
+# used by `@cfunction` in a package image, so call `perform!` here, while generating output,
+# instead of having it compiled on the first wait handed to a worker. (a function
 # of its own, as a `request` in `cooperative_wait` would be boxed, being captured there.)
 function wait_here(wait::W, obj::O) where {W,O}
     request = WaitRequest{W,O,Base.promote_op(wait, O)}()
@@ -221,12 +240,6 @@ function wait_here(wait::W, obj::O) where {W,O}
     perform!(request)
     isempty(request.result) && throw(request.exception)
     return Some(request.result[1])
-end
-
-@static if isdefined(Base, :tls_world_age)
-    tls_world_age() = Base.tls_world_age()
-else
-    tls_world_age() = ccall(:jl_get_tls_world_age, UInt, ())
 end
 
 # we don't know the size of `uv_sem_t` (a `sem_t` on Linux, a Mach `semaphore_t` on macOS,
@@ -286,7 +299,7 @@ function wait_worker_loop(data::Ptr{Cvoid})
         request = worker.request::WaitRequest
         worker.request = nothing
 
-        Core._call_in_world(request.world, perform!, request)
+        ccall(request.perform, Cvoid, (Any,), request)
 
         # become available before waking the caller, so that it finds this worker when it
         # immediately waits again
@@ -334,9 +347,11 @@ end
 # hand a request to a worker, returning whether one was available. that is always the case
 # for objects that cannot be polled, which use an overflow worker when all others are busy.
 function submit!(request::WaitRequest, pollable::Bool)
-    # handing over the request must not be interrupted halfway, or the worker would be lost
-    uninterruptible() do
-        worker = @lock wait_worker_lock begin
+    # handing over the request must not be interrupted or cancelled halfway, or the worker
+    # would be lost
+    defer_interrupts() do
+        lock_uncancellable(wait_worker_lock)
+        worker = try
             if !isempty(idle_wait_workers)
                 pop!(idle_wait_workers)
             elseif length(wait_workers) < MAX_WAIT_WORKERS
@@ -348,6 +363,8 @@ function submit!(request::WaitRequest, pollable::Bool)
             else
                 create_wait_worker(true)
             end
+        finally
+            unlock(wait_worker_lock)
         end
         worker === nothing && return false
         # wake the worker after releasing the lock, which it takes when done
@@ -459,10 +476,10 @@ function subscribe!(subscribe::F, obj, c::Completion) where {F}
     return
 end
 
-function wait_completion(c::Completion)
+function wait_completion(c::Completion, cancellable::Bool)
     locked(c.cond.lock) do
         while (@atomic c.state) == PENDING
-            Base.wait(c.cond)
+            wait_condition(c.cond, cancellable)
         end
     end
     return
@@ -473,22 +490,33 @@ end
 
 # returns whether `obj` completed while polling for a worker to become available. when
 # resuming an interrupted wait, keeps waiting for the submitted request.
-function wait_cooperatively(request::WaitRequest, obj, isdone::D) where {D}
-    while !request.submitted && !submit!(request, isdone !== nothing)
-        # all workers are busy: poll the object, periodically checking for a worker
+function wait_cooperatively(request::WaitRequest, obj, isdone::D, cancellable::Bool) where {D}
+    if !request.submitted && !submit!(request, isdone !== nothing)
+        poll = () -> poll_until_submitted(request, obj, isdone)
+        (cancellable ? poll() : shielded(poll)) && return true
+    end
+
+    wait_signal(request.done, cancellable)
+    return false
+end
+
+# all workers are busy: poll the object, periodically checking for a worker
+function poll_until_submitted(request::WaitRequest, obj, isdone::D) where {D}
+    while true
         t0 = time_ns()
         while time_ns() - t0 < POLL_RETRY_NS
             isdone(obj) && return true
             yield()
         end
+        # unlike waiting, yielding is not a cancellation point (a no-op when shielded)
+        check_cancelled()
+        submit!(request, true) && return false
     end
-
-    wait_signal(request.done)
-    return false
 end
 
-# run `f` in a scope that task cancellation does not apply to, and check afterwards whether
-# the task was cancelled in the meantime
+# run `f` in a scope that task cancellation does not apply to. entering a scope allocates, so
+# this is only used to call functions we were passed, which may contain any cancellation
+# point. callers check afterwards whether the task was cancelled in the meantime.
 @static if isdefined(Base, :CANCEL_TOKEN)
     shielded(f::F) where {F} = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
     check_cancelled() = Base.checkcancel(Base.CANCEL_TOKEN[])
@@ -497,8 +525,18 @@ else
     check_cancelled() = nothing
 end
 
+# like `disable_sigint`, which on Julia 1.15 also enters a scope to shield `f` from
+# cancellation, and thus allocates
+function defer_interrupts(f::F) where {F}
+    ccall(:jl_sigatomic_begin, Cvoid, ())
+    ret = f()
+    # when `f` throws, unwinding does this
+    ccall(:jl_sigatomic_end, Cvoid, ())
+    return ret
+end
+
 # run `f` without it being interrupted or cancelled
-uninterruptible(f::F) where {F} = shielded(() -> disable_sigint(f))
+uninterruptible(f::F) where {F} = shielded(() -> defer_interrupts(f))
 
 """
     cooperative_wait(wait, obj; subscribe=nothing, isdone=nothing, spin=true,
@@ -508,9 +546,11 @@ Wait for `obj` to complete without blocking the calling thread, so that other ta
 on it in the meantime.
 
 `wait(obj)` should perform a blocking wait for `obj`. By default, it is executed on a
-separate thread (in the caller's world, i.e., seeing the same method definitions as a
-direct call), so it should block in a GC-safe manner (e.g., using [`@gcsafe_ccall`](@ref))
-and set up any thread-local state it relies on (e.g., the active context).
+separate thread, so it should block in a GC-safe manner (e.g., using
+[`@gcsafe_ccall`](@ref)) and set up any thread-local state it relies on (e.g., the active
+context). It then uses the latest method definitions, which can be newer than the ones the
+caller sees. If `wait` was redefined and returns a value that does not match the type that
+was inferred for the caller, a `TypeError` is thrown.
 
 Alternatively, if the driver can notify completion by calling back, pass a function
 `subscribe(obj, payload::Ptr{Cvoid})` that registers such a callback, which in turn calls
@@ -620,13 +660,7 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
         end
         request = acquired::WaitRequest{W,O,R}
         push!(request.call, (wait, obj))
-        # only box the world when it changed, which is rare
-        world = tls_world_age()
-        old_world = request.world
-        if !(old_world isa UInt && old_world == world)
-            request.world = world
-        end
-        slow_wait = () -> wait_cooperatively(request, obj, isdone)
+        slow_wait = () -> wait_cooperatively(request, obj, isdone, cancellable)
         polled = cancellable ? slow_wait() : wait_uninterrupted(slow_wait, interrupt)
         exception = request.exception
         result = isempty(request.result) ? nothing : Some{R}(request.result[1])
@@ -639,37 +673,34 @@ function cooperative_wait(wait::W, obj::O; subscribe::S=nothing, isdone::D=nothi
         try
             slow_wait = function ()
                 uninterruptible(() -> subscribe!(subscribe, obj, c))
-                wait_completion(c)
+                wait_completion(c, cancellable)
             end
             cancellable ? slow_wait() : wait_uninterrupted(slow_wait, interrupt)
         finally
             # when unwinding (e.g., because of an interrupt), the callback may still use
             # the completion, which the pool keeps alive until then
-            disable_sigint(() -> release_completion(c))
+            defer_interrupts(() -> release_completion(c))
         end
         return nothing
     end
 end
 
 # an interrupt can be delivered wherever we yield or hit a safepoint. keep waiting, resuming
-# from where we were, and throw the first interrupt once done. cancellation is deferred by
-# running in a shielded scope.
+# from where we were, and throw the first interrupt once done. `slow_wait` itself is not
+# cancellable, so cancellation is only checked for afterwards.
 function wait_uninterrupted(slow_wait::F, interrupt) where {F}
-    ret = shielded() do
-        first_interrupt = interrupt
-        local ret
-        while true
-            try
-                ret = slow_wait()
-                break
-            catch err
-                err isa InterruptException || rethrow()
-                first_interrupt === nothing && (first_interrupt = err)
-            end
+    first_interrupt = interrupt
+    local ret
+    while true
+        try
+            ret = slow_wait()
+            break
+        catch err
+            err isa InterruptException || rethrow()
+            first_interrupt === nothing && (first_interrupt = err)
         end
-        first_interrupt === nothing || throw(first_interrupt)
-        return ret
     end
+    first_interrupt === nothing || throw(first_interrupt)
     check_cancelled()
     return ret
 end
