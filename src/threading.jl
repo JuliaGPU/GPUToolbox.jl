@@ -30,7 +30,7 @@ end
 
 LazyInitialized{T}() where {T} = LazyInitialized{T}(nothing, ReentrantLock())
 
-@inline function Base.get!(constructor::Base.Callable, x::LazyInitialized{T}) where {T}
+@inline function Base.get!(constructor::F, x::LazyInitialized{T}) where {T,F<:Base.Callable}
     val = @atomic :acquire x.value
     val !== nothing && return Base.something(val)::T
     return slow_init!(constructor, x)::T

@@ -164,6 +164,27 @@ using IOCapture
         @test all(==((1, 1, 1, 1)), results)
     end
 
+    # Methods that only forward a callable are not specialized on it by default. If such a
+    # call isn't inlined, `juliac --trim` cannot resolve it.
+    @testset "specialization on forwarded callables" begin
+        function invoked_signatures(f, types)
+            code, _ = only(code_typed(f, types))
+            targets = [ex.args[1] for ex in code.code if Meta.isexpr(ex, :invoke)]
+            # Julia 1.12+ may refer to a `CodeInstance` instead of a `MethodInstance`
+            return [(t isa Core.MethodInstance ? t : t.def).specTypes for t in targets]
+        end
+
+        callable = () -> rand(Int)
+        F = typeof(callable)
+
+        call_get!(f, lazy) = @noinline get!(f, lazy)
+        @test Tuple{typeof(get!),F,LazyInitialized{Int}} in
+              invoked_signatures(call_get!, (F, LazyInitialized{Int}))
+
+        call_shielded(f) = @noinline GPUToolbox.shielded(f)
+        @test Tuple{typeof(GPUToolbox.shielded),F} in invoked_signatures(call_shielded, (F,))
+    end
+
     @testset "@memoize" begin
         # Test basic memoization without key
         call_count = Ref(0)
@@ -291,6 +312,23 @@ using IOCapture
         @test_throws BoundsError test_bad_index_memo(0)
         @test_throws BoundsError test_bad_index_memo(-1)
         @test bad_index_call_count[] == 0
+
+        # The body must only be expanded once, or a nested `@memoize` gets multiple caches.
+        # Cover each way to miss: no storage yet, beyond its end, and an empty slot.
+        nested_call_count = Ref(0)
+        function test_nested_memo(x)
+            @memoize index=x begin
+                @memoize begin
+                    nested_call_count[] += 1
+                    100
+                end::Int
+            end::Int
+        end
+
+        @test test_nested_memo(1) == 100
+        @test test_nested_memo(4) == 100
+        @test test_nested_memo(2) == 100
+        @test nested_call_count[] == 1
 
         @test_throws ArgumentError macroexpand(
             @__MODULE__, :(@memoize x::Int begin x end::Int)
