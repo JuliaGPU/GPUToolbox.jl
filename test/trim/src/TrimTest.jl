@@ -45,6 +45,28 @@ memoized_key(k) = @memoize key=k::Int begin 3k end::Int
 caches(n) = lazy(n) == n && memoized(n) == n && memoized_index(n) == 2n &&
             memoized_key(n) == 3n
 
+# functions of different types in one list
+function callbacks(n)
+    total = Ref(0)
+    list = [GPUToolbox.Callback(() -> total[] += n),
+            GPUToolbox.Callback(() -> total[] += length("ab"))]
+    foreach(callback -> callback(), list)
+    return total[] == n + 2
+end
+
+# a callback that queues another one, for a function of another type
+const QUEUE = GPUToolbox.Callback[]
+@noinline queue(f::F, x) where {F} = (push!(QUEUE, GPUToolbox.Callback(() -> f(x))); nothing)
+release(total) = queue(((x, n),) -> x[] += n, (total, 2))
+function nested_callbacks()
+    total = Ref(0)
+    queue(release, total)
+    while !isempty(QUEUE)
+        pop!(QUEUE)()
+    end
+    return total[] == 2
+end
+
 function check(name::String, ok::Bool)
     println(Core.stdout, name, ok ? ": passed" : ": failed")
     return ok
@@ -54,6 +76,8 @@ function (@main)(args::Vector{String})
     ok = check("worker waits", worker_waits())
     ok &= check("notified wait", notified_wait())
     ok &= check("caches", caches(length(args) + 1))
+    ok &= check("callbacks", callbacks(length(args) + 1))
+    ok &= check("nested callbacks", nested_callbacks())
     return ok ? 0 : 1
 end
 

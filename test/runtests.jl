@@ -1157,5 +1157,6 @@ using IOCapture
 
     include("synchronization.jl")
     include("launch.jl")
+    include("callback.jl")
     include("public.jl")
 end
