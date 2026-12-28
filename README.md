@@ -30,6 +30,9 @@ Use `using GPUToolbox: @public` to declare public names in packages that also su
 Julia 1.10. The macro requires an explicit import to avoid conflicts with packages
 that already define `@public`.
 
+`GPUToolbox.Callback` stores a function to be called later, like the release of a resource,
+such that programs compiled with `juliac --trim` can call it.
+
 It also provides `GPUToolbox.Overlays`, method tables with device overrides of Base
 functionality that GPU back-ends can share by stacking them underneath their own method
 table, and the tools back-ends use to define device-only functions and to check that no
